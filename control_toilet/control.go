@@ -160,9 +160,9 @@ func MonitorLevelSensor() {
 
 	for {
 		if pin.Read() == gpio.Low {
-			fmt.Println("수위 정상")
+			log.Println("수위 정상")
 		} else {
-			fmt.Println("수위 비정상: 보충해 주십시오: 소독액 분무를 중단합니다.")
+			log.Println("수위 비정상: 보충해 주십시오: 소독액 분무를 중단합니다.")
 		}
 		time.Sleep(5 * time.Second)
 	}

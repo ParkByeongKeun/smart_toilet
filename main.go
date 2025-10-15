@@ -1,10 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
+	"io/ioutil"
 	"log"
 	"math/rand"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,19 +41,58 @@ type SensorData struct {
 	Motion      float64 `json:"motion"`
 }
 
+// WeatherData 구조체 정의
+type WeatherData struct {
+	Time        string  `json:"time"`
+	StationID   string  `json:"station_id"`
+	WindDir     int     `json:"wind_direction"`
+	WindSpeed   float64 `json:"wind_speed"`
+	Temperature float64 `json:"temperature"`
+	Humidity    float64 `json:"humidity"`
+	Pressure    float64 `json:"pressure"`
+	Rainfall    float64 `json:"rainfall"`
+	PM10        float64 `json:"pm10"`        // PM10 (μg/m³)
+	AirQuality  string  `json:"air_quality"` // 대기질 상태
+}
+
+// AirQualityData 대기질 데이터 구조체
+type AirQualityData struct {
+	PM10       float64 `json:"pm10"`
+	AirQuality string  `json:"air_quality"`
+}
+
 var (
 	latestSensor      SensorData
+	latestWeather     WeatherData
 	latestInstallAddr string
 	lb_txt            string
+	serialPort        serialLib.Port
 
 	displayMu sync.Mutex
 	stopLoop  chan struct{}
 )
 
-func formatDisplayText(status string, sensor SensorData) string {
+func formatDisplayText(status string, weather WeatherData) string {
+	// 현재 시간 가져오기
+	now := time.Now()
+
+	var timeStr string
+	hour := now.Hour()
+	minute := now.Minute()
+
+	if hour == 0 {
+		timeStr = fmt.Sprintf("오전 12:%02d", minute)
+	} else if hour < 12 {
+		timeStr = fmt.Sprintf("오전 %02d:%02d", hour, minute)
+	} else if hour == 12 {
+		timeStr = fmt.Sprintf("오후 12:%02d", minute)
+	} else {
+		timeStr = fmt.Sprintf("오후 %02d:%02d", hour-12, minute)
+	}
+
 	return fmt.Sprintf(
-		"%s 온도 %2.0f℃ 습도 %2.0f%% 미세먼지 %2.0f 초미세먼지 %2.0f",
-		status, sensor.Temperature, sensor.Humidity, sensor.Pm10, sensor.Pm2_5)
+		"%s %s 온도 %2.0f℃ 습도 %2.0f%% 미세먼지 %s",
+		status, timeStr, weather.Temperature, weather.Humidity, weather.AirQuality)
 }
 
 func main() {
@@ -59,6 +104,8 @@ func main() {
 	}
 	defer port.Close()
 
+	// 전역 변수에 포트 저장
+	serialPort = port
 	controlClientID := fmt.Sprintf("controlClient_%s", randomString(5))
 	receiveClientID := fmt.Sprintf("receiveClient_%s", randomString(5))
 
@@ -79,9 +126,9 @@ func main() {
 
 	// 초기 메시지 설정
 	lb_txt = "살기 좋은 유성구! 테스트 중입니다."
-	// initialMsg := formatDisplayText(lb_txt, latestSensor)
-	// sendTextToLED(port, initialMsg)
-	// sendTextToLED(port, lb_txt)
+
+	// 초기 날씨 데이터 로드
+	updateWeatherData()
 	// 수동 제어 메시지
 	_ = mqtt.Subscribe(controlClient, "device_1_ac/lb", 0, func(client mqttlib.Client, msg mqttlib.Message) {
 		var payload Payload
@@ -136,10 +183,10 @@ func main() {
 		}
 	})
 
-	// // 텍스트 표시 고루틴
-	// stopLoop = make(chan struct{})
-	// go displayLoop(port, &latestSensor)
-	// go control_toilet.MonitorLevelSensor()
+	// 텍스트 표시 고루틴
+	stopLoop = make(chan struct{})
+	go displayLoop(serialPort, &latestWeather)
+	go control_toilet.MonitorLevelSensor()
 	// 센서 데이터 최신값 저장
 	go func() {
 		for data := range sensorDataChan {
@@ -153,35 +200,53 @@ func main() {
 		}
 	}()
 
+	// 3분마다 날씨 데이터 가져오기
+	go func() {
+		ticker := time.NewTicker(3 * time.Minute)
+		defer ticker.Stop()
+
+		// 초기 데이터 로드
+		updateWeatherData()
+
+		for {
+			select {
+			case <-ticker.C:
+				updateWeatherData()
+			}
+		}
+	}()
+
 	// 메시지 수신 → 바로 표시
 	for incomingText := range messageChan {
 		log.Printf("수신된 메시지: %s", incomingText)
 
-		// displayMu.Lock()
+		displayMu.Lock()
 		lb_txt = incomingText
-		// close(stopLoop)                // 이전 루프 중단
-		// stopLoop = make(chan struct{}) // 새 채널
-		// go displayLoop(port, &latestSensor)
-		// displayMu.Unlock()
+		if stopLoop != nil {
+			close(stopLoop) // 이전 루프 중단
+		}
+		stopLoop = make(chan struct{}) // 새 채널
+		go displayLoop(serialPort, &latestWeather)
+		displayMu.Unlock()
 
-		// text := formatDisplayText(lb_txt, latestSensor)
-		log.Printf("즉시 출력: %s", lb_txt)
-		// sendTextToLED(port, lb_txt)
+		text := formatDisplayText(lb_txt, latestWeather)
+		log.Printf("즉시 출력: %s", text)
+		sendTextToLED(serialPort, text)
 	}
 
 }
 
-func displayLoop(port serialLib.Port, sensor *SensorData) {
+func displayLoop(port serialLib.Port, weather *WeatherData) {
 	for {
 		select {
 		case <-stopLoop:
 			log.Println("표시 루프 중단됨")
 			return
 		default:
-			text := formatDisplayText(lb_txt, *sensor)
+			text := formatDisplayText(lb_txt, *weather)
 			sendTextToLED(port, text)
 
-			wait := calculateDisplayDuration(lb_txt)
+			wait := calculateDisplayDuration(lb_txt) // lb_txt 대신 text 사용
 			log.Printf("다음 표시까지 대기: %v", wait)
 			timer := time.NewTimer(wait)
 			select {
@@ -196,7 +261,7 @@ func displayLoop(port serialLib.Port, sensor *SensorData) {
 }
 
 func sendTextToLED(port serialLib.Port, text string) {
-	data := fmt.Sprintf("IDX=01,SPD=4,DLY=2,YSZ=2,FIX=0,EFF=040004000400,TXT=$C01$F00$W01$A00%s", text)
+	data := fmt.Sprintf("IDX=01,SPD=4,DLY=3,YSZ=2,FIX=0,EFF=040004000400,TXT=$C01$F00$W01$A00%s", text)
 	packet, err := serial.BuildPacket(data)
 	if err != nil {
 		log.Printf("패킷 생성 실패: %v", err)
@@ -217,7 +282,9 @@ func sendTextToLED(port serialLib.Port, text string) {
 
 func calculateDisplayDuration(text string) time.Duration {
 	total := 0 * time.Millisecond
-	baseTime := 23 * time.Second
+	//22 second -> 오후 02:20 온도 1 습도 1 미세먼지 1 시간
+	//파라미터 text -> 위 기본 데이터를 제외한 텍스트
+	baseTime := 22 * time.Second
 
 	for _, r := range text {
 		switch {
@@ -261,4 +328,287 @@ func randomString(n int) string {
 		b[i] = letters[rand.Intn(len(letters))]
 	}
 	return string(b)
+}
+
+// updateWeatherData 날씨 데이터를 업데이트하는 함수
+func updateWeatherData() {
+	log.Println("날씨 데이터 업데이트 시작...")
+
+	// 기상청 API URL (대전 지역: 133)
+	url := "https://apihub.kma.go.kr/api/typ01/url/kma_sfctm2.php?stn=133&help=1&authKey=n5Lnm28-TVuS55tvPj1bAw"
+
+	// API 요청 보내기
+	resp, err := http.Get(url)
+	if err != nil {
+		log.Printf("날씨 API 요청 실패: %v", err)
+		return
+	}
+	defer resp.Body.Close()
+
+	// 응답 본문 읽기
+	body, err := ioutil.ReadAll(resp.Body)
+	if err != nil {
+		log.Printf("날씨 API 응답 읽기 실패: %v", err)
+		return
+	}
+
+	// 고정폭 텍스트 파싱
+	weatherDataList := parseWeatherData(string(body))
+
+	// 대기질 데이터 가져오기
+	airQualityData := getAirQualityData()
+
+	if len(weatherDataList) > 0 {
+		// 첫 번째 데이터 사용
+		weather := weatherDataList[0]
+		weather.PM10 = airQualityData.PM10
+		weather.AirQuality = airQualityData.AirQuality
+
+		displayMu.Lock()
+		latestWeather = weather
+
+		// 데이터가 변경되었으므로 displayLoop 재시작하여 새로운 텍스트 길이 반영
+		// if stopLoop != nil {
+		// 	close(stopLoop) // 이전 루프 중단
+		// }
+		// stopLoop = make(chan struct{}) // 새 채널
+		// go displayLoop(serialPort, &latestWeather)
+
+		displayMu.Unlock()
+
+		log.Printf("날씨 데이터 업데이트 완료: 온도 %.1f℃, 습도 %.1f%%, 미세먼지 %s (%.1f μg/m³)",
+			weather.Temperature, weather.Humidity, weather.AirQuality, weather.PM10)
+	} else {
+		log.Println("날씨 데이터 파싱 실패")
+	}
+}
+
+func parseWeatherData(rawData string) []WeatherData {
+	var weatherDataList []WeatherData
+
+	scanner := bufio.NewScanner(strings.NewReader(rawData))
+	dataStarted := false
+
+	for scanner.Scan() {
+		line := scanner.Text()
+
+		// 데이터 시작 확인
+		if strings.Contains(line, "#START7777") {
+			dataStarted = true
+			continue
+		}
+
+		// 데이터 종료 확인
+		if strings.Contains(line, "#7777END") {
+			break
+		}
+
+		// 헤더나 주석 라인 건너뛰기
+		if !dataStarted || strings.HasPrefix(line, "#") || len(strings.TrimSpace(line)) == 0 {
+			continue
+		}
+
+		// 데이터 라인 파싱
+		if len(line) >= 80 {
+			weatherData := parseDataLine(line)
+			if weatherData != nil {
+				weatherDataList = append(weatherDataList, *weatherData)
+			}
+		}
+	}
+
+	return weatherDataList
+}
+
+func parseDataLine(line string) *WeatherData {
+	if len(line) < 80 {
+		return nil
+	}
+
+	// 간단한 파싱: 공백으로 구분된 값들을 배열로 분리
+	fields := strings.Fields(line)
+
+	// 최소 필드 수 확인
+	if len(fields) < 15 {
+		return nil
+	}
+
+	// 각 필드 파싱
+	timeStr := fields[0]      // TM: 관측시각
+	stationID := fields[1]    // STN: 지점번호
+	windDirStr := fields[2]   // WD: 풍향
+	windSpeedStr := fields[3] // WS: 풍속
+
+	// 기압, 기온, 습도, 강수량은 더 뒤쪽에 위치
+	pressureStr := fields[7]     // PA: 현지기압
+	temperatureStr := fields[11] // TA: 기온
+	humidityStr := fields[13]    // HM: 상대습도
+	rainfallStr := fields[9]     // RN: 강수량
+
+	// 값 변환
+	windDir := parseFloat(windDirStr)
+	windSpeed := parseFloat(windSpeedStr)
+	pressure := parseFloat(pressureStr)
+	temperature := parseFloat(temperatureStr)
+	humidity := parseFloat(humidityStr)
+	rainfall := parseFloat(rainfallStr)
+
+	// 유효하지 않은 데이터 필터링 (-9.0은 결측값)
+	if temperature == -9.0 || humidity == -9.0 || pressure == -9.0 {
+		return nil
+	}
+
+	return &WeatherData{
+		Time:        timeStr,
+		StationID:   stationID,
+		WindDir:     int(windDir),
+		WindSpeed:   windSpeed,
+		Temperature: temperature,
+		Humidity:    humidity,
+		Pressure:    pressure,
+		Rainfall:    rainfall,
+		PM10:        -1.0, // 기본값, 나중에 대기질 API에서 업데이트
+		AirQuality:  "",   // 기본값, 나중에 대기질 API에서 업데이트
+	}
+}
+
+// getAirQualityData 대기질 데이터 가져오기 (공공데이터포털 대기질 예보 API)
+func getAirQualityData() AirQualityData {
+	// 공공데이터포털 대기질 예보 API URL
+	url := "http://apis.data.go.kr/B552584/ArpltnInforInqireSvc/getMinuDustFrcstDspth"
+
+	// 파라미터 설정 (오늘 날짜 사용)
+	today := time.Now().Format("2006-01-02")
+	params := map[string]string{
+		"serviceKey": "47b863da39e2989ce3c63b260cadf3b9ef29e65d4dbaec3b44fda268840d50f6",
+		"returnType": "xml",
+		"numOfRows":  "100",
+		"pageNo":     "1",
+		"searchDate": today,
+		"InformCode": "PM10",
+	}
+
+	// URL에 파라미터 추가
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		log.Printf("대기질 API 요청 생성 실패: %v", err)
+		return AirQualityData{
+			PM10:       45.8,
+			AirQuality: getAirQualityStatus(45.8),
+		}
+	}
+
+	// 쿼리 파라미터 추가
+	q := req.URL.Query()
+	for key, value := range params {
+		q.Add(key, value)
+	}
+	req.URL.RawQuery = q.Encode()
+
+	// API 호출
+	client := &http.Client{}
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Printf("대기질 API 호출 실패: %v", err)
+		return AirQualityData{
+			PM10:       45.8,
+			AirQuality: getAirQualityStatus(45.8),
+		}
+	}
+	defer resp.Body.Close()
+
+	// 응답 본문 읽기
+	body, err := ioutil.ReadAll(resp.Body)
+	if err != nil {
+		log.Printf("대기질 API 응답 읽기 실패: %v", err)
+		return AirQualityData{
+			PM10:       45.8,
+			AirQuality: getAirQualityStatus(45.8),
+		}
+	}
+
+	// log.Println("XML 응답:", string(body))
+
+	// XML 파싱하여 PM10 값 추출
+	pm10 := parseXMLAirQualityData(string(body))
+
+	return AirQualityData{
+		PM10:       pm10,
+		AirQuality: getAirQualityStatus(pm10),
+	}
+}
+
+// parseXMLAirQualityData XML 대기질 데이터 파싱 (공공데이터포털 API)
+func parseXMLAirQualityData(xmlData string) float64 {
+	// PM10 데이터만 찾기 (informCode가 PM10인 항목)
+	// 멀티라인 매칭을 위해 (?s) 플래그 사용
+	pm10Pattern := `(?s)<informCode>PM10</informCode>.*?<informGrade>([^<]+)</informGrade>`
+
+	// 정규식으로 PM10 등급 추출
+	re := regexp.MustCompile(pm10Pattern)
+	matches := re.FindStringSubmatch(xmlData)
+
+	if len(matches) > 1 {
+		gradeString := strings.TrimSpace(matches[1])
+		log.Printf("XML에서 추출한 PM10 등급 문자열: %s", gradeString)
+
+		// 대전 지역의 등급 추출
+		daejeonPattern := `대전\s*:\s*([^,]+)`
+		daejeonRe := regexp.MustCompile(daejeonPattern)
+		daejeonMatches := daejeonRe.FindStringSubmatch(gradeString)
+
+		if len(daejeonMatches) > 1 {
+			daejeonGrade := strings.TrimSpace(daejeonMatches[1])
+			log.Printf("대전 지역 PM10 등급: %s", daejeonGrade)
+
+			// 등급을 숫자로 변환
+			switch daejeonGrade {
+			case "좋음":
+				return 25.0
+			case "보통":
+				return 55.0
+			case "나쁨":
+				return 100.0
+			case "매우나쁨":
+				return 200.0
+			default:
+				log.Printf("알 수 없는 대전 등급: %s, 기본값 사용", daejeonGrade)
+				return 45.8
+			}
+		} else {
+			log.Printf("대전 지역 등급을 찾을 수 없음, 기본값 사용")
+			return 45.8
+		}
+	}
+
+	// XML에서 PM10 등급을 찾지 못한 경우 기본값 반환
+	log.Printf("XML에서 PM10 등급을 찾을 수 없음, 기본값 사용: 45.8 μg/m³")
+	return 45.8
+}
+
+// getAirQualityStatus 대기질 상태 판정 (PM10 기준)
+func getAirQualityStatus(pm10 float64) string {
+	// PM10 기준 (μg/m³)
+	if pm10 <= 30 {
+		return "좋음"
+	} else if pm10 <= 80 {
+		return "보통"
+	} else if pm10 <= 150 {
+		return "나쁨"
+	} else {
+		return "매우나쁨"
+	}
+}
+
+func parseFloat(s string) float64 {
+	s = strings.TrimSpace(s)
+	if s == "-9" || s == "-9.0" || s == "" {
+		return -9.0 // 결측값
+	}
+
+	val, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return -9.0
+	}
+	return val
 }
