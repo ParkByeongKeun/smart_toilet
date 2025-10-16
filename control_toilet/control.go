@@ -8,10 +8,6 @@ import (
 	"time"
 
 	"github.com/stianeikeland/go-rpio/v4"
-
-	"periph.io/x/conn/v3/gpio"
-	"periph.io/x/conn/v3/gpio/gpioreg"
-	"periph.io/x/host/v3"
 )
 
 type SensorData struct {
@@ -34,10 +30,11 @@ var (
 )
 
 var (
-	currentDuty float64 = 20.0  // 초기 듀티값 20%
-	dutyStep    float64 = 1.0   // 듀티 증가/감소 단위
-	dutyMaxVal  float64 = 100.0 // 최대 듀티 100%
-	dutyMinVal  float64 = 0.0   // 최소 듀티 0%
+	currentDuty     float64 = 20.0  // 초기 듀티값 20%
+	dutyStep        float64 = 1.0   // 듀티 증가/감소 단위
+	dutyMaxVal      float64 = 100.0 // 최대 듀티 100%
+	dutyMinVal      float64 = 0.0   // 최소 듀티 0%
+	gpioInitialized bool    = false // GPIO 초기화 상태
 )
 
 func ProcessSensor(data SensorData) {
@@ -139,27 +136,24 @@ func GetLatestSensor() SensorData {
 }
 
 func MonitorLevelSensor() {
-	if _, err := host.Init(); err != nil {
-		fmt.Println("GPIO 초기화 실패:", err)
-		return
+	// GPIO가 이미 초기화되어 있는지 확인
+	if !isGPIOInitialized() {
+		if err := rpio.Open(); err != nil {
+			log.Printf("GPIO 초기화 실패: %v", err)
+			return
+		}
+		gpioInitialized = true
 	}
 
-	// BCM1 핀 (물리 28)
-	pin := gpioreg.ByName("GPIO1")
-	if pin == nil {
-		fmt.Println("GPIO1 핀을 찾을 수 없습니다")
-		return
-	}
-
-	if err := pin.In(gpio.PullUp, gpio.NoEdge); err != nil {
-		fmt.Println("핀 설정 실패:", err)
-		return
-	}
+	// BCM1 핀 (물리 28) - go-rpio 사용
+	levelPin := rpio.Pin(1)
+	levelPin.Input()
+	levelPin.PullUp()
 
 	fmt.Println("수위 감지 시작")
 
 	for {
-		if pin.Read() == gpio.Low {
+		if levelPin.Read() == rpio.Low {
 			log.Println("수위 정상")
 		} else {
 			log.Println("수위 비정상: 보충해 주십시오: 소독액 분무를 중단합니다.")
@@ -184,6 +178,14 @@ func InitMotor() {
 
 	// 초기 듀티 설정
 	MoterSetDuty(currentDuty)
+
+	// GPIO 초기화 완료 표시
+	gpioInitialized = true
+}
+
+// isGPIOInitialized GPIO 초기화 상태 확인
+func isGPIOInitialized() bool {
+	return gpioInitialized
 }
 
 func InitMotorWithDown() {
@@ -202,12 +204,22 @@ func MoterForward() {
 }
 
 func MoterStop() {
+	// GPIO가 초기화되지 않은 경우 초기화
+	if !isGPIOInitialized() {
+		InitMotor()
+	}
+
 	pwma1.Low()
 	pwma2.Low()
 	fmt.Println("stop")
 }
 
 func MoterUp() {
+	// GPIO가 초기화되지 않은 경우 초기화
+	if !isGPIOInitialized() {
+		InitMotor()
+	}
+
 	if currentDuty+dutyStep <= dutyMaxVal {
 		currentDuty += dutyStep
 		MoterSetDuty(currentDuty)
@@ -217,6 +229,11 @@ func MoterUp() {
 }
 
 func MoterDown() {
+	// GPIO가 초기화되지 않은 경우 초기화
+	if !isGPIOInitialized() {
+		InitMotor()
+	}
+
 	if currentDuty-dutyStep >= dutyMinVal {
 		currentDuty -= dutyStep
 		MoterSetDuty(currentDuty)
@@ -232,6 +249,11 @@ func MoterReverse() {
 }
 
 func MoterSetDuty(percent float64) {
+	if !isGPIOInitialized() {
+		InitMotor()
+	}
+	MoterForward()
+
 	duty := uint32(percent * dutyMax / 100.0)
 	pwmPin.DutyCycle(duty, uint32(dutyMax))
 	fmt.Printf("PWM 듀티: %.1f%%\n", percent)
@@ -246,7 +268,6 @@ func runI2CCommand(cmdStr string) {
 }
 
 func ControlI2C(command string) {
-	log.Println("123 = ", command)
 	switch command {
 	case "spray_female":
 		runI2CCommand("i2ctransfer -f -y -a 1 w2@0x11 0x10 0x01")

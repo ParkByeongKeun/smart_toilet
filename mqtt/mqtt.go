@@ -39,3 +39,11 @@ func Subscribe(client mqtt.Client, topic string, qos byte, handler mqtt.MessageH
 	}
 	return nil
 }
+
+func Publish(client mqtt.Client, topic string, qos byte, retained bool, payload string) error {
+	token := client.Publish(topic, qos, retained, payload)
+	if token.WaitTimeout(10*time.Second) && token.Error() != nil {
+		return token.Error()
+	}
+	return nil
+}

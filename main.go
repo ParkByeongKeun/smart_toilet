@@ -67,6 +67,8 @@ var (
 	latestInstallAddr string
 	lb_txt            string
 	serialPort        serialLib.Port
+	controlClient     mqttlib.Client
+	lastPM10Status    string = "좋음" // PM10 이전 상태값 저장 (기본값: 좋음)
 
 	displayMu sync.Mutex
 	stopLoop  chan struct{}
@@ -111,7 +113,7 @@ func main() {
 
 	tlsconfig := utils.NewTLSConfig()
 
-	controlClient, err := mqtt.InitMQTT("tls://ijoon.iptime.org:25812", controlClientID, "ijoon", "vXH5iVMqTfXB", tlsconfig)
+	controlClient, err = mqtt.InitMQTT("tls://ijoon.iptime.org:25812", controlClientID, "ijoon", "vXH5iVMqTfXB", tlsconfig)
 
 	if err != nil {
 		log.Println("dev sev MQTT 초기화 실패: %v", err)
@@ -197,6 +199,9 @@ func main() {
 				Motion: fmt.Sprintf("%v", data.Motion), // motion이 float이면 string 변환 필요
 			})
 			control_toilet.ProcessSensor(control_toilet.GetLatestSensor())
+
+			// 센서 데이터를 MQTT로 발송
+			publishSensorData(controlClient, data)
 		}
 	}()
 
@@ -376,6 +381,9 @@ func updateWeatherData() {
 
 		displayMu.Unlock()
 
+		// 날씨 데이터를 MQTT로 발송
+		publishWeatherData(controlClient, weather)
+
 		log.Printf("날씨 데이터 업데이트 완료: 온도 %.1f℃, 습도 %.1f%%, 미세먼지 %s (%.1f μg/m³)",
 			weather.Temperature, weather.Humidity, weather.AirQuality, weather.PM10)
 	} else {
@@ -529,17 +537,18 @@ func getAirQualityData() AirQualityData {
 
 	// log.Println("XML 응답:", string(body))
 
-	// XML 파싱하여 PM10 값 추출
-	pm10 := parseXMLAirQualityData(string(body))
+	// XML 파싱하여 PM10 상태값 추출
+	pm10Status := parseXMLAirQualityData(string(body))
+	pm10Value := getPM10ValueFromStatus(pm10Status)
 
 	return AirQualityData{
-		PM10:       pm10,
-		AirQuality: getAirQualityStatus(pm10),
+		PM10:       pm10Value,
+		AirQuality: pm10Status,
 	}
 }
 
 // parseXMLAirQualityData XML 대기질 데이터 파싱 (공공데이터포털 API)
-func parseXMLAirQualityData(xmlData string) float64 {
+func parseXMLAirQualityData(xmlData string) string {
 	// PM10 데이터만 찾기 (informCode가 PM10인 항목)
 	// 멀티라인 매칭을 위해 (?s) 플래그 사용
 	pm10Pattern := `(?s)<informCode>PM10</informCode>.*?<informGrade>([^<]+)</informGrade>`
@@ -561,29 +570,24 @@ func parseXMLAirQualityData(xmlData string) float64 {
 			daejeonGrade := strings.TrimSpace(daejeonMatches[1])
 			log.Printf("대전 지역 PM10 등급: %s", daejeonGrade)
 
-			// 등급을 숫자로 변환
+			// 유효한 등급인지 확인하고 이전값 업데이트
 			switch daejeonGrade {
-			case "좋음":
-				return 25.0
-			case "보통":
-				return 55.0
-			case "나쁨":
-				return 100.0
-			case "매우나쁨":
-				return 200.0
+			case "좋음", "보통", "나쁨", "매우나쁨":
+				lastPM10Status = daejeonGrade
+				return daejeonGrade
 			default:
-				log.Printf("알 수 없는 대전 등급: %s, 기본값 사용", daejeonGrade)
-				return 45.8
+				log.Printf("알 수 없는 대전 등급: %s, 이전값 사용: %s", daejeonGrade, lastPM10Status)
+				return lastPM10Status
 			}
 		} else {
-			log.Printf("대전 지역 등급을 찾을 수 없음, 기본값 사용")
-			return 45.8
+			log.Printf("대전 지역 등급을 찾을 수 없음, 이전값 사용: %s", lastPM10Status)
+			return lastPM10Status
 		}
 	}
 
-	// XML에서 PM10 등급을 찾지 못한 경우 기본값 반환
-	log.Printf("XML에서 PM10 등급을 찾을 수 없음, 기본값 사용: 45.8 μg/m³")
-	return 45.8
+	// XML에서 PM10 등급을 찾지 못한 경우 이전값 반환
+	log.Printf("XML에서 PM10 등급을 찾을 수 없음, 이전값 사용: %s", lastPM10Status)
+	return lastPM10Status
 }
 
 // getAirQualityStatus 대기질 상태 판정 (PM10 기준)
@@ -600,6 +604,23 @@ func getAirQualityStatus(pm10 float64) string {
 	}
 }
 
+// getPM10ValueFromStatus 상태값을 숫자 값으로 변환
+func getPM10ValueFromStatus(status string) float64 {
+	switch status {
+	case "좋음":
+		return 25.0
+	case "보통":
+		return 55.0
+	case "나쁨":
+		return 100.0
+	case "매우나쁨":
+		return 200.0
+	default:
+		log.Printf("알 수 없는 PM10 상태값: %s, 기본값 사용", status)
+		return 25.0 // 기본값을 "좋음"에 해당하는 25.0으로 설정
+	}
+}
+
 func parseFloat(s string) float64 {
 	s = strings.TrimSpace(s)
 	if s == "-9" || s == "-9.0" || s == "" {
@@ -611,4 +632,57 @@ func parseFloat(s string) float64 {
 		return -9.0
 	}
 	return val
+}
+
+// publishSensorData 센서 데이터를 MQTT로 발송
+func publishSensorData(client mqttlib.Client, data SensorData) {
+	if client == nil || !client.IsConnected() {
+		log.Println("MQTT 클라이언트가 연결되지 않음, 센서 데이터 발송 스킵")
+		return
+	}
+
+	// 온도 발송 (retained message)
+	if err := mqtt.Publish(client, "device_1_ac/data/temp", 0, true, fmt.Sprintf("%.1f", data.Temperature)); err != nil {
+		log.Printf("온도 데이터 발송 실패: %v", err)
+	}
+
+	// 습도 발송 (retained message)
+	if err := mqtt.Publish(client, "device_1_ac/data/humidity", 0, true, fmt.Sprintf("%.1f", data.Humidity)); err != nil {
+		log.Printf("습도 데이터 발송 실패: %v", err)
+	}
+
+	// PM10 상태값 발송 (retained message)
+	pm10Status := getAirQualityStatus(data.Pm10)
+	if err := mqtt.Publish(client, "device_1_ac/data/pm10", 0, true, pm10Status); err != nil {
+		log.Printf("PM10 데이터 발송 실패: %v", err)
+	}
+
+	log.Printf("센서 데이터 MQTT 발송 완료: 온도 %.1f℃, 습도 %.1f%%, PM10 %s",
+		data.Temperature, data.Humidity, pm10Status)
+}
+
+// publishWeatherData 날씨 데이터를 MQTT로 발송
+func publishWeatherData(client mqttlib.Client, weather WeatherData) {
+	if client == nil || !client.IsConnected() {
+		log.Println("MQTT 클라이언트가 연결되지 않음, 날씨 데이터 발송 스킵")
+		return
+	}
+
+	// 온도 발송 (retained message)
+	if err := mqtt.Publish(client, "device_1_ac/data/temp", 0, true, fmt.Sprintf("%.1f", weather.Temperature)); err != nil {
+		log.Printf("날씨 온도 데이터 발송 실패: %v", err)
+	}
+
+	// 습도 발송 (retained message)
+	if err := mqtt.Publish(client, "device_1_ac/data/humidity", 0, true, fmt.Sprintf("%.1f", weather.Humidity)); err != nil {
+		log.Printf("날씨 습도 데이터 발송 실패: %v", err)
+	}
+
+	// PM10 상태값 발송 (retained message)
+	if err := mqtt.Publish(client, "device_1_ac/data/pm10", 0, true, weather.AirQuality); err != nil {
+		log.Printf("날씨 PM10 데이터 발송 실패: %v", err)
+	}
+
+	log.Printf("날씨 데이터 MQTT 발송 완료: 온도 %.1f℃, 습도 %.1f%%, PM10 %s",
+		weather.Temperature, weather.Humidity, weather.AirQuality)
 }
