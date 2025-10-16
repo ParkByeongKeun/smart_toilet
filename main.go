@@ -93,7 +93,7 @@ func formatDisplayText(status string, weather WeatherData) string {
 	}
 
 	return fmt.Sprintf(
-		"%s %s 온도 %2.0f℃ 습도 %2.0f%% 미세먼지 %s",
+		"%s %s 온도 %2.1f℃ 습도 %2.0f%% 미세먼지 %s",
 		status, timeStr, weather.Temperature, weather.Humidity, weather.AirQuality)
 }
 
@@ -172,6 +172,7 @@ func main() {
 		switch cmd.Command {
 		case "motor_start":
 			control_toilet.InitMotor()
+			control_toilet.MoterForward()
 		case "motor_stop":
 			control_toilet.MoterStop()
 		case "motor_speed_up":

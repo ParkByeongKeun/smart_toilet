@@ -1,186 +1,127 @@
 package control_toilet
 
 import (
+	"bufio"
 	"fmt"
 	"log"
 	"os/exec"
-	"sync"
+	"strconv"
 	"time"
 
 	"github.com/stianeikeland/go-rpio/v4"
-)
-
-type SensorData struct {
-	Pm10   float64
-	VOC    float64
-	Motion string
-}
-
-var (
-	lastDisinfectTime time.Time
-	disinfecting      bool
-	mutex             sync.Mutex
 )
 
 var (
 	pwma1   rpio.Pin
 	pwma2   rpio.Pin
 	pwmPin  rpio.Pin
-	dutyMax = 1000.0
+	dutyMax = 100.0 // Python과 동일하게 0-100% 범위
+
+	currentDuty     int           = 20    // 초기 듀티값 20% (Python과 동일한 int)
+	dutyStep        int           = 1     // 듀티 증가/감소 단위
+	dutyMaxVal      int           = 100   // 최대 듀티 100%
+	dutyMinVal      int           = 0     // 최소 듀티 0%
+	gpioInitialized bool          = false // GPIO 초기화 상태
+	motorProcess    *exec.Cmd             // 모터 프로세스
+	motorStdin      *bufio.Writer         // 모터 프로세스에 명령 전달
 )
 
-var (
-	currentDuty     float64 = 20.0  // 초기 듀티값 20%
-	dutyStep        float64 = 1.0   // 듀티 증가/감소 단위
-	dutyMaxVal      float64 = 100.0 // 최대 듀티 100%
-	dutyMinVal      float64 = 0.0   // 최소 듀티 0%
-	gpioInitialized bool    = false // GPIO 초기화 상태
-)
-
-func ProcessSensor(data SensorData) {
-	// PM10 조건
-	if data.Pm10 >= 20 {
-		go runScript("pm_warning.sh")
-	}
-
-	// VOC 조건
-	if data.VOC >= 150 {
-		go runScript("voc_warning.sh")
-	}
-
-	// 소독 조건 체크
-	now := time.Now()
-	if now.Hour() == 2 && now.Minute() < 2 && !disinfecting {
-		go handleDisinfection(data)
-	}
-}
-
-func handleDisinfection(initial SensorData) {
-	mutex.Lock()
-	if disinfecting {
-		mutex.Unlock()
-		return
-	}
-	disinfecting = true
-	mutex.Unlock()
-
-	log.Println("🧴 소독 시작")
-
-	// 전체 소독 시간: 2분
-	totalTime := 2 * time.Minute
-	start := time.Now()
-	elapsed := time.Duration(0)
-
-	cmd := exec.Command("sh", "disinfect.sh")
-	if err := cmd.Start(); err != nil {
-		log.Printf("소독 스크립트 실행 실패: %v", err)
-		return
-	}
-
-	// 상태 체크 루프
-	for elapsed < totalTime {
-		time.Sleep(2 * time.Second) // 주기적으로 체크
-
-		// 센서 재확인 (예: 최신 값 받아오는 콜백 필요)
-		latest := GetLatestSensor() // 추후 구현
-		if latest.Motion != "none" {
-			log.Println("🙅‍♂️ 사람이 감지되어 소독 일시 정지")
-			_ = cmd.Process.Kill()
-			for {
-				time.Sleep(1 * time.Second)
-				latest = GetLatestSensor()
-				if latest.Motion == "none" {
-					log.Println("✅ 사람이 사라져 소독 재개")
-					break
-				}
-			}
-			cmd = exec.Command("sh", "disinfect.sh")
-			if err := cmd.Start(); err != nil {
-				log.Printf("재시작 실패: %v", err)
-				break
-			}
-		}
-
-		elapsed = time.Since(start)
-	}
-
-	mutex.Lock()
-	disinfecting = false
-	mutex.Unlock()
-
-	log.Println("🧴 소독 종료")
-}
-
-func runScript(scriptName string) {
-	log.Printf("스크립트 실행: %s", scriptName)
-	cmd := exec.Command("sh", scriptName)
-	if err := cmd.Run(); err != nil {
-		log.Printf("스크립트 실행 실패: %v", err)
-	}
-}
-
-// 이건 main에서 최신 센서값을 동기화 해줘야 함
-var latestSensor SensorData
-var sensorMu sync.RWMutex
-
-func UpdateSensor(data SensorData) {
-	sensorMu.Lock()
-	defer sensorMu.Unlock()
-	latestSensor = data
-}
-
-func GetLatestSensor() SensorData {
-	sensorMu.RLock()
-	defer sensorMu.RUnlock()
-	return latestSensor
-}
-
-func MonitorLevelSensor() {
-	// GPIO가 이미 초기화되어 있는지 확인
-	if !isGPIOInitialized() {
-		if err := rpio.Open(); err != nil {
-			log.Printf("GPIO 초기화 실패: %v", err)
-			return
-		}
-		gpioInitialized = true
-	}
-
-	// BCM1 핀 (물리 28) - go-rpio 사용
-	levelPin := rpio.Pin(1)
-	levelPin.Input()
-	levelPin.PullUp()
-
-	fmt.Println("수위 감지 시작")
-
-	for {
-		if levelPin.Read() == rpio.Low {
-			log.Println("수위 정상")
-		} else {
-			log.Println("수위 비정상: 보충해 주십시오: 소독액 분무를 중단합니다.")
-		}
-		time.Sleep(5 * time.Second)
-	}
-}
-
+// InitMotor 모터 초기화 (Python과 동일한 방식)
 func InitMotor() {
-	if err := rpio.Open(); err != nil {
-		log.Fatalf("GPIO 초기화 실패: %v", err)
+	if isGPIOInitialized() && motorStdin != nil {
+		log.Printf("모터가 이미 초기화됨 - 초기화 건너뜀")
+		return
 	}
-	pwma1 = rpio.Pin(20)
-	pwma2 = rpio.Pin(21)
-	pwmPin = rpio.Pin(26)
 
-	pwma1.Output()
-	pwma2.Output()
+	log.Printf("모터 초기화 시작...")
 
-	pwmPin.Pwm()
-	pwmPin.Freq(10 * 1000) // 10kHz
+	// Python 프로세스 시작 (키보드 입력 대신 stdin으로 명령 전달)
+	cmd := exec.Command("sudo", "python3", "-c", `
+import RPi.GPIO as GPIO
+import sys
+import time
 
-	// 초기 듀티 설정
-	MoterSetDuty(currentDuty)
+# 핀 설정 (Python과 동일)
+PWMA1 = 20 
+PWMA2 = 21
+D1 = 26
+PWM_Hz = 10
+PWM_Duty = 20
 
-	// GPIO 초기화 완료 표시
+try:
+    # GPIO 초기화
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setwarnings(False)
+    GPIO.setup(PWMA1, GPIO.OUT)
+    GPIO.setup(PWMA2, GPIO.OUT)
+    GPIO.setup(D1, GPIO.OUT)
+
+    print("PWM 초기화 시작...")
+    # PWM 초기화 (Python과 동일)
+    p1 = GPIO.PWM(D1, PWM_Hz)
+    p1.start(PWM_Duty)
+    print("PWM 시작 완료")
+
+    print("모터 방향 설정...")
+    # 모터 정지 상태로 시작 (Python과 동일)
+    GPIO.output(PWMA1, 0)
+    GPIO.output(PWMA2, 0)
+    print("모터 정지 상태로 시작: 듀티 %d%%")
+
+    # stdin에서 명령을 받아서 처리
+    while True:
+        try:
+            command = input().strip()
+            if command == "f":  # forward
+                GPIO.output(PWMA1, 1)
+                GPIO.output(PWMA2, 0)
+                print("forward")
+            elif command == "s":  # stop
+                GPIO.output(PWMA1, 0)
+                GPIO.output(PWMA2, 0)
+                print("stop")
+            elif command == "u":  # speed up
+                PWM_Duty = min(100, PWM_Duty + 1)
+                p1.ChangeDutyCycle(PWM_Duty)
+                print(f"speed up: {PWM_Duty}%")
+            elif command == "d":  # speed down
+                PWM_Duty = max(0, PWM_Duty - 1)
+                p1.ChangeDutyCycle(PWM_Duty)
+                print(f"speed down: {PWM_Duty}%")
+            elif command == "quit":
+                break
+        except EOFError:
+            break
+        except Exception as e:
+            print(f"명령 처리 오류: {e}")
+            
+except Exception as e:
+    print(f"오류 발생: {e}")
+    sys.exit(1)
+except KeyboardInterrupt:
+    print("모터 정지")
+    GPIO.cleanup()
+`, strconv.Itoa(currentDuty))
+
+	// stdin 파이프 설정
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		log.Printf("stdin 파이프 설정 실패: %v", err)
+		return
+	}
+
+	// 프로세스 시작
+	err = cmd.Start()
+	if err != nil {
+		log.Printf("Python 실행 오류: %v", err)
+		return
+	}
+
+	// 프로세스 저장
+	motorProcess = cmd
+	motorStdin = bufio.NewWriter(stdin)
 	gpioInitialized = true
+	log.Printf("모터 프로세스 시작됨 (PID: %d)", cmd.Process.Pid)
 }
 
 // isGPIOInitialized GPIO 초기화 상태 확인
@@ -198,65 +139,139 @@ func InitMotorWithDown() {
 }
 
 func MoterForward() {
-	pwma1.High()
-	pwma2.Low()
+	if !isGPIOInitialized() {
+		log.Printf("모터가 시작되지 않음. motor_start 명령을 먼저 실행하세요.")
+		return
+	}
+
+	if motorStdin == nil {
+		log.Printf("motorStdin이 nil입니다. 모터를 다시 초기화합니다.")
+		InitMotor()
+		return
+	}
+
+	// Python 프로세스에 'f' 명령 전달
+	_, err := motorStdin.WriteString("f\n")
+	if err != nil {
+		log.Printf("forward 명령 전달 실패: %v", err)
+		return
+	}
+	motorStdin.Flush()
+
+	log.Printf("모터 방향: forward (PWMA1=HIGH, PWMA2=LOW)")
 	fmt.Println("forward")
 }
 
 func MoterStop() {
-	// GPIO가 초기화되지 않은 경우 초기화
-	if !isGPIOInitialized() {
-		InitMotor()
+	if !isGPIOInitialized() || motorStdin == nil {
+		log.Printf("모터가 시작되지 않음. motor_start 명령을 먼저 실행하세요.")
+		return
 	}
 
-	pwma1.Low()
-	pwma2.Low()
+	// Python 프로세스에 's' 명령 전달
+	_, err := motorStdin.WriteString("s\n")
+	if err != nil {
+		log.Printf("stop 명령 전달 실패: %v", err)
+		return
+	}
+	motorStdin.Flush()
+
 	fmt.Println("stop")
 }
 
 func MoterUp() {
-	// GPIO가 초기화되지 않은 경우 초기화
-	if !isGPIOInitialized() {
-		InitMotor()
+	if !isGPIOInitialized() || motorStdin == nil {
+		log.Printf("모터가 시작되지 않음. motor_start 명령을 먼저 실행하세요.")
+		return
 	}
 
 	if currentDuty+dutyStep <= dutyMaxVal {
 		currentDuty += dutyStep
-		MoterSetDuty(currentDuty)
+		log.Printf("PWM 듀티 증가: %d%%", currentDuty)
+
+		// Python 프로세스에 'u' 명령 전달
+		_, err := motorStdin.WriteString("u\n")
+		if err != nil {
+			log.Printf("speed up 명령 전달 실패: %v", err)
+			return
+		}
+		motorStdin.Flush()
+
+		fmt.Println("up")
 	} else {
-		fmt.Println("PWM 듀티 최대값(100%)에 도달")
+		log.Printf("최대 듀티에 도달: %d%%", dutyMaxVal)
 	}
 }
 
 func MoterDown() {
-	// GPIO가 초기화되지 않은 경우 초기화
-	if !isGPIOInitialized() {
-		InitMotor()
+	if !isGPIOInitialized() || motorStdin == nil {
+		log.Printf("모터가 시작되지 않음. motor_start 명령을 먼저 실행하세요.")
+		return
 	}
 
 	if currentDuty-dutyStep >= dutyMinVal {
 		currentDuty -= dutyStep
-		MoterSetDuty(currentDuty)
+		log.Printf("PWM 듀티 감소: %d%%", currentDuty)
+
+		// Python 프로세스에 'd' 명령 전달
+		_, err := motorStdin.WriteString("d\n")
+		if err != nil {
+			log.Printf("speed down 명령 전달 실패: %v", err)
+			return
+		}
+		motorStdin.Flush()
+
+		fmt.Println("down")
 	} else {
-		fmt.Println("PWM 듀티 최소값(0%)에 도달")
+		log.Printf("최소 듀티에 도달: %d%%", dutyMinVal)
 	}
 }
 
-func MoterReverse() {
-	pwma1.Low()
-	pwma2.High()
-	fmt.Println("reverse")
-}
-
-func MoterSetDuty(percent float64) {
+func MoterSetDuty(percent int) {
 	if !isGPIOInitialized() {
-		InitMotor()
+		log.Printf("GPIO가 초기화되지 않음")
+		return
 	}
-	MoterForward()
 
-	duty := uint32(percent * dutyMax / 100.0)
-	pwmPin.DutyCycle(duty, uint32(dutyMax))
-	fmt.Printf("PWM 듀티: %.1f%%\n", percent)
+	if percent < 0 {
+		percent = 0
+	} else if percent > 100 {
+		percent = 100
+	}
+
+	currentDuty = percent
+	log.Printf("PWM 듀티 설정: %d%%", currentDuty)
+}
+
+// MonitorLevelSensor 수위 센서 모니터링
+func MonitorLevelSensor() {
+	if !isGPIOInitialized() {
+		if err := rpio.Open(); err != nil {
+			log.Printf("GPIO 초기화 실패: %v", err)
+			return
+		}
+		gpioInitialized = true
+	}
+	levelPin := rpio.Pin(1)
+	levelPin.Input()
+	levelPin.PullUp()
+
+	for {
+		level := levelPin.Read()
+		if level == rpio.Low {
+			log.Printf("수위 낮음")
+		} else {
+			log.Printf("수위 정상")
+		}
+		time.Sleep(1 * time.Second)
+	}
+}
+
+// SensorData 센서 데이터 구조체
+type SensorData struct {
+	Pm10   float64
+	VOC    float64
+	Motion string
 }
 
 func runI2CCommand(cmdStr string) {
@@ -267,7 +282,11 @@ func runI2CCommand(cmdStr string) {
 	}
 }
 
+var latestSensorData SensorData
+
+// ControlI2C I2C 제어 함수
 func ControlI2C(command string) {
+	log.Println("123 = ", command)
 	switch command {
 	case "spray_female":
 		runI2CCommand("i2ctransfer -f -y -a 1 w2@0x11 0x10 0x01")
@@ -285,5 +304,42 @@ func ControlI2C(command string) {
 		runI2CCommand("i2ctransfer -f -y -a 1 w2@0x11 0x10 0x00")
 	default:
 		log.Printf("알 수 없는 I2C 제어 명령: %s", command)
+	}
+}
+
+// UpdateSensor 센서 데이터 업데이트
+func UpdateSensor(data SensorData) {
+	latestSensorData = data
+	log.Printf("센서 데이터 업데이트: PM10=%s, VOC=%s, Motion=%s", data.Pm10, data.VOC, data.Motion)
+}
+
+// GetLatestSensor 최신 센서 데이터 반환
+func GetLatestSensor() SensorData {
+	return latestSensorData
+}
+
+// ProcessSensor 센서 데이터 처리
+func ProcessSensor(data SensorData) {
+	log.Printf("센서 데이터 처리: PM10=%s, VOC=%s, Motion=%s", data.Pm10, data.VOC, data.Motion)
+	// 센서 데이터 처리 로직 구현
+}
+
+// Cleanup 정리 함수
+func Cleanup() {
+	if motorStdin != nil {
+		motorStdin.WriteString("quit\n")
+		motorStdin.Flush()
+		motorStdin = nil
+	}
+
+	if motorProcess != nil {
+		motorProcess.Process.Kill()
+		motorProcess.Wait()
+		motorProcess = nil
+	}
+
+	if gpioInitialized {
+		rpio.Close()
+		gpioInitialized = false
 	}
 }
