@@ -24,6 +24,10 @@ var (
 	gpioInitialized bool          = false // GPIO 초기화 상태
 	motorProcess    *exec.Cmd             // 모터 프로세스
 	motorStdin      *bufio.Writer         // 모터 프로세스에 명령 전달
+
+	// 자동 프로세스 제어용
+	autoSprayCancel  chan bool // 자동 프로세스 중단 신호
+	autoSprayRunning bool      // 자동 프로세스 실행 상태
 )
 
 // InitMotor 모터 초기화 (Python과 동일한 방식)
@@ -284,24 +288,129 @@ func runI2CCommand(cmdStr string) {
 
 var latestSensorData SensorData
 
+// AutoSprayProcess 자동 소독 프로세스 (모터시작 → 10초 대기 → 소독실행 → 15초 대기 → 정지)
+func AutoSprayProcess(sprayCommand string) {
+	log.Printf("자동 소독 프로세스 시작: %s", sprayCommand)
+
+	// 실행 중인 프로세스가 있으면 잠시 대기
+	if autoSprayRunning {
+		log.Printf("이전 프로세스가 실행 중입니다. 잠시 대기합니다...")
+		time.Sleep(1 * time.Second)
+	}
+
+	autoSprayRunning = true
+	defer func() {
+		autoSprayRunning = false
+		autoSprayCancel = nil // 채널 정리
+		log.Printf("자동 소독 프로세스 종료: %s", sprayCommand)
+	}()
+
+	// 중단 신호용 채널 생성
+	cancel := make(chan bool, 1)
+	autoSprayCancel = cancel
+
+	// 1. 모터 초기화 및 시작
+	log.Printf("모터 초기화 및 시작...")
+	InitMotor() // main.go와 동일한 순서로 항상 초기화 먼저
+	MoterForward()
+
+	// 2. 10초 대기 (중단 가능)
+	log.Printf("10초 대기 중...")
+	if !waitWithCancel(10*time.Second, cancel) {
+		log.Printf("자동 소독 프로세스 중단됨 (10초 대기 중)")
+		// 중단 시에도 모터 정지
+		MoterStop()
+		return
+	}
+
+	// 3. 소독 커맨드 실행
+	log.Printf("소독 커맨드 실행: %s", sprayCommand)
+	switch sprayCommand {
+	case "spray_female":
+		runI2CCommand("i2ctransfer -f -y -a 1 w2@0x11 0x10 0x01")
+	case "spray_male":
+		runI2CCommand("i2ctransfer -f -y -a 1 w2@0x11 0x10 0x02")
+	case "spray_both":
+		runI2CCommand("i2ctransfer -f -y -a 1 w2@0x11 0x10 0x03")
+	}
+
+	// 4. 15초 대기 (중단 가능)
+	log.Printf("15초 대기 중...")
+	if !waitWithCancel(15*time.Second, cancel) {
+		log.Printf("자동 소독 프로세스 중단됨 (15초 대기 중)")
+		// 중단 시에도 모터 정지
+		MoterStop()
+		return
+	}
+
+	// 5. stop_all 실행
+	log.Printf("모든 소독 중지...")
+	runI2CCommand("i2ctransfer -f -y -a 1 w2@0x11 0x10 0x00")
+
+	// 6. 모터 정지
+	log.Printf("모터 정지...")
+	MoterStop()
+
+	log.Printf("자동 소독 프로세스 완료: %s", sprayCommand)
+}
+
+// waitWithCancel 중단 가능한 대기 함수
+func waitWithCancel(duration time.Duration, cancel chan bool) bool {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+
+	select {
+	case <-timer.C:
+		return true // 정상 완료
+	case <-cancel:
+		return false // 중단됨
+	}
+}
+
 // ControlI2C I2C 제어 함수
 func ControlI2C(command string) {
 	log.Println("123 = ", command)
 	switch command {
 	case "spray_female":
-		runI2CCommand("i2ctransfer -f -y -a 1 w2@0x11 0x10 0x01")
+		// 실행 중인 프로세스가 있으면 먼저 중단
+		if autoSprayRunning && autoSprayCancel != nil {
+			log.Printf("실행 중인 자동 소독 프로세스를 중단하고 새로운 프로세스를 시작합니다.")
+			autoSprayCancel <- true
+		}
+		// 자동 소독 프로세스 실행 (고루틴으로 비동기 처리)
+		go AutoSprayProcess("spray_female")
 	case "spray_male":
-		runI2CCommand("i2ctransfer -f -y -a 1 w2@0x11 0x10 0x02")
+		// 실행 중인 프로세스가 있으면 먼저 중단
+		if autoSprayRunning && autoSprayCancel != nil {
+			log.Printf("실행 중인 자동 소독 프로세스를 중단하고 새로운 프로세스를 시작합니다.")
+			autoSprayCancel <- true
+		}
+		// 자동 소독 프로세스 실행 (고루틴으로 비동기 처리)
+		go AutoSprayProcess("spray_male")
+	case "spray_both":
+		// 실행 중인 프로세스가 있으면 먼저 중단
+		if autoSprayRunning && autoSprayCancel != nil {
+			log.Printf("실행 중인 자동 소독 프로세스를 중단하고 새로운 프로세스를 시작합니다.")
+			autoSprayCancel <- true
+		}
+		// 자동 소독 프로세스 실행 (고루틴으로 비동기 처리)
+		go AutoSprayProcess("spray_both")
 	case "fan_female":
 		runI2CCommand("i2ctransfer -f -y -a 1 w2@0x11 0x10 0x04")
 	case "fan_male":
 		runI2CCommand("i2ctransfer -f -y -a 1 w2@0x11 0x10 0x08")
 	case "fan_both":
 		runI2CCommand("i2ctransfer -f -y -a 1 w2@0x11 0x10 0x0C")
-	case "spray_both":
-		runI2CCommand("i2ctransfer -f -y -a 1 w2@0x11 0x10 0x03")
 	case "stop_all":
+		// 실행 중인 자동 프로세스가 있으면 중단
+		if autoSprayRunning && autoSprayCancel != nil {
+			log.Printf("실행 중인 자동 소독 프로세스를 중단합니다.")
+			autoSprayCancel <- true
+		}
+		// I2C 명령 실행
 		runI2CCommand("i2ctransfer -f -y -a 1 w2@0x11 0x10 0x00")
+		// stop_all 시에도 모터 정지
+		MoterStop()
 	default:
 		log.Printf("알 수 없는 I2C 제어 명령: %s", command)
 	}

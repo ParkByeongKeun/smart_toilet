@@ -8,6 +8,7 @@ import (
 	"log"
 	"math/rand"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -72,7 +73,54 @@ var (
 
 	displayMu sync.Mutex
 	stopLoop  chan struct{}
+
+	// LED 텍스트 파일 경로
+	ledTextFilePath = "/home/toilet/works/smart_toilet/led_text.txt"
 )
+
+// loadLEDTextFromFile 파일에서 LED 텍스트를 읽어옵니다
+func loadLEDTextFromFile() string {
+	if _, err := os.Stat(ledTextFilePath); os.IsNotExist(err) {
+		log.Printf("LED 텍스트 파일이 없습니다. 기본 메시지를 사용합니다.")
+		return "살기 좋은 유성구! 테스트 중입니다."
+	}
+
+	data, err := ioutil.ReadFile(ledTextFilePath)
+	if err != nil {
+		log.Printf("LED 텍스트 파일 읽기 실패: %v", err)
+		return "살기 좋은 유성구! 테스트 중입니다."
+	}
+
+	text := strings.TrimSpace(string(data))
+	if text == "" {
+		log.Printf("LED 텍스트 파일이 비어있습니다. 기본 메시지를 사용합니다.")
+		return "살기 좋은 유성구! 테스트 중입니다."
+	}
+
+	log.Printf("LED 텍스트 파일에서 읽어온 메시지: %s", text)
+	return text
+}
+
+// saveLEDTextToFile LED 텍스트를 파일에 저장합니다
+func saveLEDTextToFile(text string) {
+	// 디렉토리가 없으면 생성
+	dir := "/home/toilet/works/smart_toilet"
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		err := os.MkdirAll(dir, 0755)
+		if err != nil {
+			log.Printf("디렉토리 생성 실패: %v", err)
+			return
+		}
+		log.Printf("디렉토리 생성됨: %s", dir)
+	}
+
+	err := ioutil.WriteFile(ledTextFilePath, []byte(text), 0644)
+	if err != nil {
+		log.Printf("LED 텍스트 파일 저장 실패: %v", err)
+	} else {
+		log.Printf("LED 텍스트 파일에 저장됨: %s", text)
+	}
+}
 
 func formatDisplayText(status string, weather WeatherData) string {
 	// 현재 시간 가져오기
@@ -126,11 +174,10 @@ func main() {
 	messageChan := make(chan string)
 	sensorDataChan := make(chan SensorData, 1)
 
-	// 초기 메시지 설정
-	lb_txt = "살기 좋은 유성구! 테스트 중입니다."
+	// 초기 메시지 설정 (파일에서 읽어오기)
+	lb_txt = loadLEDTextFromFile()
 
-	// 초기 날씨 데이터 로드
-	updateWeatherData()
+	go updateWeatherData()
 	// 수동 제어 메시지
 	_ = mqtt.Subscribe(controlClient, "device_1_ac/lb", 0, func(client mqttlib.Client, msg mqttlib.Message) {
 		var payload Payload
@@ -211,13 +258,12 @@ func main() {
 		ticker := time.NewTicker(3 * time.Minute)
 		defer ticker.Stop()
 
-		// 초기 데이터 로드
-		updateWeatherData()
+		go updateWeatherData()
 
 		for {
 			select {
 			case <-ticker.C:
-				updateWeatherData()
+				go updateWeatherData()
 			}
 		}
 	}()
@@ -225,6 +271,9 @@ func main() {
 	// 메시지 수신 → 바로 표시
 	for incomingText := range messageChan {
 		log.Printf("수신된 메시지: %s", incomingText)
+
+		// LED 텍스트를 파일에 저장
+		saveLEDTextToFile(incomingText)
 
 		displayMu.Lock()
 		lb_txt = incomingText
