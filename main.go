@@ -161,78 +161,120 @@ func main() {
 
 	tlsconfig := utils.NewTLSConfig()
 
-	controlClient, err = mqtt.InitMQTT("tls://ijoon.iptime.org:25812", controlClientID, "ijoon", "vXH5iVMqTfXB", tlsconfig)
-
-	if err != nil {
-		log.Println("dev sev MQTT 초기화 실패: %v", err)
-	}
-	receiveClient, err := mqtt.InitMQTT("tcp://localhost:1883", receiveClientID, "ijoon", "vXH5iVMqTfXB", nil)
-	if err != nil {
-		log.Println("local MQTT 초기화 실패: %v", err)
-	}
-
-	messageChan := make(chan string)
+	messageChan := make(chan string, 10)
 	sensorDataChan := make(chan SensorData, 1)
 
 	// 초기 메시지 설정 (파일에서 읽어오기)
 	lb_txt = loadLEDTextFromFile()
 
+	// controlClient 재구독 함수 정의
+	resubscribeControlClient := func(client mqttlib.Client) {
+		log.Println("controlClient 재구독 시작...")
+		
+		// device_1_ac/lb 구독
+		if err := mqtt.Subscribe(client, "device_1_ac/lb", 0, func(c mqttlib.Client, msg mqttlib.Message) {
+			log.Printf("device_1_ac/lb MQTT 메시지 수신: %s", string(msg.Payload()))
+			var payload Payload
+			if err := json.Unmarshal(msg.Payload(), &payload); err != nil {
+				log.Printf("lb 메시지 파싱 실패: %v", err)
+				return
+			}
+			// 논블로킹 전송 (버퍼가 가득 차면 로그만 남기고 스킵)
+			select {
+			case messageChan <- payload.Action:
+			default:
+				log.Printf("경고: messageChan 버퍼 가득참, 메시지 스킵: %s", payload.Action)
+			}
+		}); err != nil {
+			log.Printf("device_1_ac/lb 재구독 실패: %v", err)
+		} else {
+			log.Println("device_1_ac/lb 재구독 성공")
+		}
+
+		// device_1_ac/control 구독
+		if err := mqtt.Subscribe(client, "device_1_ac/control", 0, func(c mqttlib.Client, msg mqttlib.Message) {
+			var cmd ControlCommand
+			if err := json.Unmarshal(msg.Payload(), &cmd); err != nil {
+				log.Printf("control 메시지 파싱 실패: %v", err)
+				return
+			}
+
+			log.Printf("control 명령 수신: %s", cmd.Command)
+
+			switch cmd.Command {
+			case "motor_start":
+				control_toilet.InitMotor()
+				control_toilet.MoterForward()
+			case "motor_stop":
+				control_toilet.MoterStop()
+			case "motor_speed_up":
+				control_toilet.MoterUp()
+			case "motor_speed_down":
+				control_toilet.MoterDown()
+			case "spray_female", "spray_male", "fan_female", "fan_male", "fan_both", "spray_both", "stop_all":
+				control_toilet.ControlI2C(cmd.Command)
+			default:
+				log.Printf("알 수 없는 명령: %s", cmd.Command)
+			}
+		}); err != nil {
+			log.Printf("device_1_ac/control 재구독 실패: %v", err)
+		} else {
+			log.Println("device_1_ac/control 재구독 성공")
+		}
+	}
+
+	// receiveClient 재구독 함수 정의
+	resubscribeReceiveClient := func(client mqttlib.Client) {
+		log.Println("receiveClient 재구독 시작...")
+		
+		// device_1_ac/sensor 구독
+		if err := mqtt.Subscribe(client, "device_1_ac/sensor", 0, func(c mqttlib.Client, msg mqttlib.Message) {
+			var data SensorData
+			if err := json.Unmarshal(msg.Payload(), &data); err != nil {
+				log.Printf("센서 데이터 파싱 실패: %v", err)
+				return
+			}
+			// 논블로킹 전송
+			select {
+			case sensorDataChan <- data:
+			default:
+				log.Printf("경고: sensorDataChan 버퍼 가득참, 데이터 스킵")
+			}
+		}); err != nil {
+			log.Printf("device_1_ac/sensor 재구독 실패: %v", err)
+		} else {
+			log.Println("device_1_ac/sensor 재구독 성공")
+		}
+
+		// device_1_ac/install_addr 구독
+		if err := mqtt.Subscribe(client, "device_1_ac/install_addr", 0, func(c mqttlib.Client, msg mqttlib.Message) {
+			latestInstallAddr = string(msg.Payload())
+			log.Printf("설치 위치 수신: %s", latestInstallAddr)
+		}); err != nil {
+			log.Printf("device_1_ac/install_addr 재구독 실패: %v", err)
+		} else {
+			log.Println("device_1_ac/install_addr 재구독 성공")
+		}
+	}
+
+	// controlClient 초기화 (재구독 함수 전달)
+	controlClient, err = mqtt.InitMQTT("tls://ijoon.iptime.org:25812", controlClientID, "ijoon", "vXH5iVMqTfXB", tlsconfig, resubscribeControlClient)
+	if err != nil {
+		log.Printf("dev sev MQTT 초기화 실패: %v", err)
+	} else {
+		log.Println("controlClient 초기화 성공, 초기 구독 시작...")
+		resubscribeControlClient(controlClient)
+	}
+
+	// receiveClient 초기화 (재구독 함수 전달)
+	receiveClient, err := mqtt.InitMQTT("tcp://localhost:1883", receiveClientID, "ijoon", "vXH5iVMqTfXB", nil, resubscribeReceiveClient)
+	if err != nil {
+		log.Printf("local MQTT 초기화 실패: %v", err)
+	} else {
+		log.Println("receiveClient 초기화 성공, 초기 구독 시작...")
+		resubscribeReceiveClient(receiveClient)
+	}
 	go updateWeatherData()
-	// 수동 제어 메시지
-	_ = mqtt.Subscribe(controlClient, "device_1_ac/lb", 0, func(client mqttlib.Client, msg mqttlib.Message) {
-		var payload Payload
-		if err := json.Unmarshal(msg.Payload(), &payload); err != nil {
-			log.Printf("lb 메시지 파싱 실패: %v", err)
-			return
-		}
-		messageChan <- payload.Action
-	})
-
-	// 잘못된 sensor 구독 제거
-	// 센서 데이터는 receiveClient에서만 받음
-
-	// 센서 데이터
-	_ = mqtt.Subscribe(receiveClient, "device_1_ac/sensor", 0, func(client mqttlib.Client, msg mqttlib.Message) {
-		var data SensorData
-		if err := json.Unmarshal(msg.Payload(), &data); err != nil {
-			log.Printf("센서 데이터 파싱 실패: %v", err)
-			return
-		}
-		sensorDataChan <- data
-	})
-
-	// 설치 위치 (male/female)
-	_ = mqtt.Subscribe(receiveClient, "device_1_ac/install_addr", 0, func(client mqttlib.Client, msg mqttlib.Message) {
-		latestInstallAddr = string(msg.Payload())
-		log.Printf("설치 위치 수신: %s", latestInstallAddr)
-	})
-
-	_ = mqtt.Subscribe(controlClient, "device_1_ac/control", 0, func(client mqttlib.Client, msg mqttlib.Message) {
-		var cmd ControlCommand
-		if err := json.Unmarshal(msg.Payload(), &cmd); err != nil {
-			log.Printf("control 메시지 파싱 실패: %v", err)
-			return
-		}
-
-		log.Printf("control 명령 수신: %s", cmd.Command)
-
-		switch cmd.Command {
-		case "motor_start":
-			control_toilet.InitMotor()
-			control_toilet.MoterForward()
-		case "motor_stop":
-			control_toilet.MoterStop()
-		case "motor_speed_up":
-			control_toilet.MoterUp()
-		case "motor_speed_down":
-			control_toilet.MoterDown()
-		case "spray_female", "spray_male", "fan_female", "fan_male", "fan_both", "spray_both", "stop_all":
-			control_toilet.ControlI2C(cmd.Command)
-		default:
-			log.Printf("알 수 없는 명령: %s", cmd.Command)
-		}
-	})
-
 	// 텍스트 표시 고루틴
 	stopLoop = make(chan struct{})
 	go displayLoop(serialPort, &latestWeather)
