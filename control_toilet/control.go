@@ -41,71 +41,71 @@ func InitMotor() {
 
 	// Python 프로세스 시작 (키보드 입력 대신 stdin으로 명령 전달)
 	cmd := exec.Command("sudo", "python3", "-c", `
-import RPi.GPIO as GPIO
-import sys
-import time
+		import RPi.GPIO as GPIO
+		import sys
+		import time
 
-# 핀 설정 (Python과 동일)
-PWMA1 = 20 
-PWMA2 = 21
-D1 = 26
-PWM_Hz = 10
-PWM_Duty = 20
+		# 핀 설정 (Python과 동일)
+		PWMA1 = 20 
+		PWMA2 = 21
+		D1 = 26
+		PWM_Hz = 10
+		PWM_Duty = 20
 
-try:
-    # GPIO 초기화
-    GPIO.setmode(GPIO.BCM)
-    GPIO.setwarnings(False)
-    GPIO.setup(PWMA1, GPIO.OUT)
-    GPIO.setup(PWMA2, GPIO.OUT)
-    GPIO.setup(D1, GPIO.OUT)
+		try:
+			# GPIO 초기화
+			GPIO.setmode(GPIO.BCM)
+			GPIO.setwarnings(False)
+			GPIO.setup(PWMA1, GPIO.OUT)
+			GPIO.setup(PWMA2, GPIO.OUT)
+			GPIO.setup(D1, GPIO.OUT)
 
-    print("PWM 초기화 시작...")
-    # PWM 초기화 (Python과 동일)
-    p1 = GPIO.PWM(D1, PWM_Hz)
-    p1.start(PWM_Duty)
-    print("PWM 시작 완료")
+			print("PWM 초기화 시작...")
+			# PWM 초기화 (Python과 동일)
+			p1 = GPIO.PWM(D1, PWM_Hz)
+			p1.start(PWM_Duty)
+			print("PWM 시작 완료")
 
-    print("모터 방향 설정...")
-    # 모터 정지 상태로 시작 (Python과 동일)
-    GPIO.output(PWMA1, 0)
-    GPIO.output(PWMA2, 0)
-    print("모터 정지 상태로 시작: 듀티 %d%%")
+			print("모터 방향 설정...")
+			# 모터 정지 상태로 시작 (Python과 동일)
+			GPIO.output(PWMA1, 0)
+			GPIO.output(PWMA2, 0)
+			print("모터 정지 상태로 시작: 듀티 %d%%")
 
-    # stdin에서 명령을 받아서 처리
-    while True:
-        try:
-            command = input().strip()
-            if command == "f":  # forward
-                GPIO.output(PWMA1, 1)
-                GPIO.output(PWMA2, 0)
-                print("forward")
-            elif command == "s":  # stop
-                GPIO.output(PWMA1, 0)
-                GPIO.output(PWMA2, 0)
-                print("stop")
-            elif command == "u":  # speed up
-                PWM_Duty = min(100, PWM_Duty + 1)
-                p1.ChangeDutyCycle(PWM_Duty)
-                print(f"speed up: {PWM_Duty}%")
-            elif command == "d":  # speed down
-                PWM_Duty = max(0, PWM_Duty - 1)
-                p1.ChangeDutyCycle(PWM_Duty)
-                print(f"speed down: {PWM_Duty}%")
-            elif command == "quit":
-                break
-        except EOFError:
-            break
-        except Exception as e:
-            print(f"명령 처리 오류: {e}")
-            
-except Exception as e:
-    print(f"오류 발생: {e}")
-    sys.exit(1)
-except KeyboardInterrupt:
-    print("모터 정지")
-    GPIO.cleanup()
-`, strconv.Itoa(currentDuty))
+			# stdin에서 명령을 받아서 처리
+			while True:
+				try:
+					command = input().strip()
+					if command == "f":  # forward
+						GPIO.output(PWMA1, 1)
+						GPIO.output(PWMA2, 0)
+						print("forward")
+					elif command == "s":  # stop
+						GPIO.output(PWMA1, 0)
+						GPIO.output(PWMA2, 0)
+						print("stop")
+					elif command == "u":  # speed up
+						PWM_Duty = min(100, PWM_Duty + 1)
+						p1.ChangeDutyCycle(PWM_Duty)
+						print(f"speed up: {PWM_Duty}%")
+					elif command == "d":  # speed down
+						PWM_Duty = max(0, PWM_Duty - 1)
+						p1.ChangeDutyCycle(PWM_Duty)
+						print(f"speed down: {PWM_Duty}%")
+					elif command == "quit":
+						break
+				except EOFError:
+					break
+				except Exception as e:
+					print(f"명령 처리 오류: {e}")
+					
+		except Exception as e:
+			print(f"오류 발생: {e}")
+			sys.exit(1)
+		except KeyboardInterrupt:
+			print("모터 정지")
+			GPIO.cleanup()
+		`, strconv.Itoa(currentDuty))
 
 	// stdin 파이프 설정
 	stdin, err := cmd.StdinPipe()
@@ -263,9 +263,9 @@ func MonitorLevelSensor() {
 	for {
 		level := levelPin.Read()
 		if level == rpio.Low {
-			log.Printf("수위 낮음")
+			// log.Printf("수위 정상")
 		} else {
-			log.Printf("수위 정상")
+			// log.Printf("수위 낮음")
 		}
 		time.Sleep(1 * time.Second)
 	}
