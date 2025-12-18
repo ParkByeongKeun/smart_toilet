@@ -1,0 +1,15 @@
+# 설정 파일 (민감한 정보 포함)
+.config
+
+# 빌드된 바이너리
+main
+
+# OS 파일
+.DS_Store
+
+# IDE 파일
+.vscode/
+.idea/
+
+
+

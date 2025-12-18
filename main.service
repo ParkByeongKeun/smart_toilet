@@ -1,0 +1,13 @@
+[Unit]
+Description=My Go Application
+After=network.target
+
+[Service]
+Type=simple
+User=toilet
+ExecStart=/home/toilet/works/smart_toilet/main
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
