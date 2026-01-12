@@ -9,6 +9,7 @@ require (
 	github.com/stianeikeland/go-rpio/v4 v4.6.0
 	go.bug.st/serial v1.6.4
 	golang.org/x/term v0.34.0
+	golang.org/x/text v0.16.0
 	periph.io/x/conn/v3 v3.7.2
 	periph.io/x/host/v3 v3.8.5
 )

@@ -3,9 +3,11 @@ package control_toilet
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"log"
 	"os/exec"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/stianeikeland/go-rpio/v4"
@@ -24,6 +26,7 @@ var (
 	gpioInitialized bool          = false // GPIO 초기화 상태
 	motorProcess    *exec.Cmd             // 모터 프로세스
 	motorStdin      *bufio.Writer         // 모터 프로세스에 명령 전달
+	motorMu         sync.Mutex            // 모터 프로세스 보호
 
 	// 자동 프로세스 제어용
 	autoSprayCancel  chan bool // 자동 프로세스 중단 신호
@@ -32,6 +35,15 @@ var (
 
 // InitMotor 모터 초기화 (Python과 동일한 방식)
 func InitMotor() {
+	motorMu.Lock()
+	defer motorMu.Unlock()
+
+	// 기존 프로세스가 죽어 있으면 상태를 초기화
+	if motorProcess != nil && motorProcess.ProcessState != nil && motorProcess.ProcessState.Exited() {
+		log.Printf("이전 모터 프로세스가 종료되어 상태를 리셋합니다.")
+		resetMotorState()
+	}
+
 	if isGPIOInitialized() && motorStdin != nil {
 		log.Printf("모터가 이미 초기화됨 - 초기화 건너뜀")
 		return
@@ -41,76 +53,83 @@ func InitMotor() {
 
 	// Python 프로세스 시작 (키보드 입력 대신 stdin으로 명령 전달)
 	cmd := exec.Command("sudo", "python3", "-c", `
-		import RPi.GPIO as GPIO
-		import sys
-		import time
+import RPi.GPIO as GPIO
+import sys
+import time
 
-		# 핀 설정 (Python과 동일)
-		PWMA1 = 20 
-		PWMA2 = 21
-		D1 = 26
-		PWM_Hz = 10
-		PWM_Duty = 20
+PWMA1 = 20
+PWMA2 = 21
+D1 = 26
+PWM_Hz = 10
+PWM_Duty = 20
 
-		try:
-			# GPIO 초기화
-			GPIO.setmode(GPIO.BCM)
-			GPIO.setwarnings(False)
-			GPIO.setup(PWMA1, GPIO.OUT)
-			GPIO.setup(PWMA2, GPIO.OUT)
-			GPIO.setup(D1, GPIO.OUT)
+try:
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setwarnings(False)
+    GPIO.setup(PWMA1, GPIO.OUT)
+    GPIO.setup(PWMA2, GPIO.OUT)
+    GPIO.setup(D1, GPIO.OUT)
 
-			print("PWM 초기화 시작...")
-			# PWM 초기화 (Python과 동일)
-			p1 = GPIO.PWM(D1, PWM_Hz)
-			p1.start(PWM_Duty)
-			print("PWM 시작 완료")
+    print("PWM 초기화 시작...")
+    p1 = GPIO.PWM(D1, PWM_Hz)
+    p1.start(PWM_Duty)
+    print("PWM 시작 완료")
 
-			print("모터 방향 설정...")
-			# 모터 정지 상태로 시작 (Python과 동일)
-			GPIO.output(PWMA1, 0)
-			GPIO.output(PWMA2, 0)
-			print("모터 정지 상태로 시작: 듀티 %d%%")
+    print("모터 방향 설정...")
+    GPIO.output(PWMA1, 0)
+    GPIO.output(PWMA2, 0)
+    print("모터 정지 상태로 시작: 듀티 %d%%")
 
-			# stdin에서 명령을 받아서 처리
-			while True:
-				try:
-					command = input().strip()
-					if command == "f":  # forward
-						GPIO.output(PWMA1, 1)
-						GPIO.output(PWMA2, 0)
-						print("forward")
-					elif command == "s":  # stop
-						GPIO.output(PWMA1, 0)
-						GPIO.output(PWMA2, 0)
-						print("stop")
-					elif command == "u":  # speed up
-						PWM_Duty = min(100, PWM_Duty + 1)
-						p1.ChangeDutyCycle(PWM_Duty)
-						print(f"speed up: {PWM_Duty}%")
-					elif command == "d":  # speed down
-						PWM_Duty = max(0, PWM_Duty - 1)
-						p1.ChangeDutyCycle(PWM_Duty)
-						print(f"speed down: {PWM_Duty}%")
-					elif command == "quit":
-						break
-				except EOFError:
-					break
-				except Exception as e:
-					print(f"명령 처리 오류: {e}")
-					
-		except Exception as e:
-			print(f"오류 발생: {e}")
-			sys.exit(1)
-		except KeyboardInterrupt:
-			print("모터 정지")
-			GPIO.cleanup()
-		`, strconv.Itoa(currentDuty))
+    while True:
+        try:
+            command = input().strip()
+            if command == "f":
+                GPIO.output(PWMA1, 1)
+                GPIO.output(PWMA2, 0)
+                print("forward")
+            elif command == "s":
+                GPIO.output(PWMA1, 0)
+                GPIO.output(PWMA2, 0)
+                print("stop")
+            elif command == "u":
+                PWM_Duty = min(100, PWM_Duty + 1)
+                p1.ChangeDutyCycle(PWM_Duty)
+                print(f"speed up: {PWM_Duty}%")
+            elif command == "d":
+                PWM_Duty = max(0, PWM_Duty - 1)
+                p1.ChangeDutyCycle(PWM_Duty)
+                print(f"speed down: {PWM_Duty}%")
+            elif command == "quit":
+                break
+        except EOFError:
+            break
+        except Exception as e:
+            print(f"명령 처리 오류: {e}")
+
+except Exception as e:
+    print(f"오류 발생: {e}")
+    sys.exit(1)
+except KeyboardInterrupt:
+    print("모터 정지")
+    GPIO.cleanup()
+`, strconv.Itoa(currentDuty))
 
 	// stdin 파이프 설정
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		log.Printf("stdin 파이프 설정 실패: %v", err)
+		return
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		log.Printf("stdout 파이프 설정 실패: %v", err)
+		resetMotorState()
+		return
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		log.Printf("stderr 파이프 설정 실패: %v", err)
+		resetMotorState()
 		return
 	}
 
@@ -126,6 +145,10 @@ func InitMotor() {
 	motorStdin = bufio.NewWriter(stdin)
 	gpioInitialized = true
 	log.Printf("모터 프로세스 시작됨 (PID: %d)", cmd.Process.Pid)
+
+	// Python stdout/stderr를 로그로 출력해 문제 원인 파악
+	go pipeLog(stdout, "motor-python-stdout")
+	go pipeLog(stderr, "motor-python-stderr")
 }
 
 // isGPIOInitialized GPIO 초기화 상태 확인
@@ -143,31 +166,40 @@ func InitMotorWithDown() {
 }
 
 func MoterForward() {
-	if !isGPIOInitialized() {
+	motorMu.Lock()
+	defer motorMu.Unlock()
+
+	if !ensureMotorProcess() {
 		log.Printf("모터가 시작되지 않음. motor_start 명령을 먼저 실행하세요.")
 		return
 	}
 
+	// Python 프로세스에 'f' 명령 전달
 	if motorStdin == nil {
-		log.Printf("motorStdin이 nil입니다. 모터를 다시 초기화합니다.")
-		InitMotor()
+		log.Printf("motorStdin이 nil입니다. 초기화 재시도 후 실패.")
 		return
 	}
 
-	// Python 프로세스에 'f' 명령 전달
-	_, err := motorStdin.WriteString("f\n")
-	if err != nil {
+	if _, err := motorStdin.WriteString("f\n"); err != nil {
 		log.Printf("forward 명령 전달 실패: %v", err)
+		resetMotorState()
 		return
 	}
-	motorStdin.Flush()
+	if err := motorStdin.Flush(); err != nil {
+		log.Printf("forward flush 실패: %v", err)
+		resetMotorState()
+		return
+	}
 
 	log.Printf("모터 방향: forward (PWMA1=HIGH, PWMA2=LOW)")
 	fmt.Println("forward")
 }
 
 func MoterStop() {
-	if !isGPIOInitialized() || motorStdin == nil {
+	motorMu.Lock()
+	defer motorMu.Unlock()
+
+	if !ensureMotorProcess() || motorStdin == nil {
 		log.Printf("모터가 시작되지 않음. motor_start 명령을 먼저 실행하세요.")
 		return
 	}
@@ -184,7 +216,10 @@ func MoterStop() {
 }
 
 func MoterUp() {
-	if !isGPIOInitialized() || motorStdin == nil {
+	motorMu.Lock()
+	defer motorMu.Unlock()
+
+	if !ensureMotorProcess() || motorStdin == nil {
 		log.Printf("모터가 시작되지 않음. motor_start 명령을 먼저 실행하세요.")
 		return
 	}
@@ -208,7 +243,10 @@ func MoterUp() {
 }
 
 func MoterDown() {
-	if !isGPIOInitialized() || motorStdin == nil {
+	motorMu.Lock()
+	defer motorMu.Unlock()
+
+	if !ensureMotorProcess() || motorStdin == nil {
 		log.Printf("모터가 시작되지 않음. motor_start 명령을 먼저 실행하세요.")
 		return
 	}
@@ -232,6 +270,9 @@ func MoterDown() {
 }
 
 func MoterSetDuty(percent int) {
+	motorMu.Lock()
+	defer motorMu.Unlock()
+
 	if !isGPIOInitialized() {
 		log.Printf("GPIO가 초기화되지 않음")
 		return
@@ -315,8 +356,8 @@ func AutoSprayProcess(sprayCommand string) {
 	MoterForward()
 
 	// 2. 10초 대기 (중단 가능)
-	log.Printf("10초 대기 중...")
-	if !waitWithCancel(10*time.Second, cancel) {
+	log.Printf("60초 대기 중...")
+	if !waitWithCancel(60*time.Second, cancel) {
 		log.Printf("자동 소독 프로세스 중단됨 (10초 대기 중)")
 		// 중단 시에도 모터 정지
 		MoterStop()
@@ -335,9 +376,9 @@ func AutoSprayProcess(sprayCommand string) {
 	}
 
 	// 4. 15초 대기 (중단 가능)
-	log.Printf("15초 대기 중...")
-	if !waitWithCancel(15*time.Second, cancel) {
-		log.Printf("자동 소독 프로세스 중단됨 (15초 대기 중)")
+	log.Printf("60초 대기 중...")
+	if !waitWithCancel(60*time.Second, cancel) {
+		log.Printf("자동 소독 프로세스 중단됨 (60초 대기 중)")
 		// 중단 시에도 모터 정지
 		MoterStop()
 		return
@@ -435,6 +476,9 @@ func ProcessSensor(data SensorData) {
 
 // Cleanup 정리 함수
 func Cleanup() {
+	motorMu.Lock()
+	defer motorMu.Unlock()
+
 	if motorStdin != nil {
 		motorStdin.WriteString("quit\n")
 		motorStdin.Flush()
@@ -450,5 +494,36 @@ func Cleanup() {
 	if gpioInitialized {
 		rpio.Close()
 		gpioInitialized = false
+	}
+}
+
+// ensureMotorProcess 재시작이 필요하면 초기화 후 true/false 반환
+func ensureMotorProcess() bool {
+	// 호출 전에 반드시 motorMu를 잡고 있어야 한다.
+	if !gpioInitialized || motorProcess == nil || motorStdin == nil {
+		InitMotor()
+		return gpioInitialized && motorProcess != nil && motorStdin != nil
+	}
+	if motorProcess.ProcessState != nil && motorProcess.ProcessState.Exited() {
+		log.Printf("모터 프로세스가 종료되어 재시작합니다.")
+		InitMotor()
+		return gpioInitialized && motorProcess != nil && motorStdin != nil
+	}
+	return true
+}
+
+func resetMotorState() {
+	gpioInitialized = false
+	motorProcess = nil
+	motorStdin = nil
+}
+
+func pipeLog(r io.Reader, tag string) {
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		log.Printf("[%s] %s", tag, scanner.Text())
+	}
+	if err := scanner.Err(); err != nil {
+		log.Printf("[%s] 스캔 오류: %v", tag, err)
 	}
 }

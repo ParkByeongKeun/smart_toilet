@@ -65,13 +65,15 @@ type AirQualityData struct {
 
 // Config 설정 구조체
 type Config struct {
-	DeviceID       string `json:"device_id"`       // 예: "device_unknown"
-	MQTTBroker     string `json:"mqtt_broker"`     // TLS 브로커 주소
-	MQTTLocal      string `json:"mqtt_local"`      // 로컬 브로커 주소
-	MQTTUsername   string `json:"mqtt_username"`   // MQTT 사용자명
-	MQTTPassword   string `json:"mqtt_password"`   // MQTT 비밀번호
-	SerialPort     string `json:"serial_port"`     // 시리얼 포트 경로
+	DeviceID       string `json:"device_id"`        // 예: "device_unknown"
+	MQTTBroker     string `json:"mqtt_broker"`      // TLS 브로커 주소
+	MQTTLocal      string `json:"mqtt_local"`       // 로컬 브로커 주소
+	MQTTUsername   string `json:"mqtt_username"`    // MQTT 사용자명
+	MQTTPassword   string `json:"mqtt_password"`    // MQTT 비밀번호
+	SerialPort     string `json:"serial_port"`      // 시리얼 포트 경로
 	SerialBaudRate int    `json:"serial_baud_rate"` // 시리얼 보드레이트
+	// LED 전광판 프로토콜 버전 (1: 기존, 2: 신규 텍스트 명령형)
+	SerialProtocolVersion int `json:"serial_protocol_version"`
 }
 
 var (
@@ -82,7 +84,10 @@ var (
 	serialPort        serialLib.Port
 	controlClient     mqttlib.Client
 	lastPM10Status    string = "좋음" // PM10 이전 상태값 저장 (기본값: 좋음)
-	appConfig         Config // 전역 설정
+	appConfig         Config        // 전역 설정
+	lastV2Text        string        // 프로토콜2에서 마지막으로 전송한 문구
+	v2TModeSent       bool          // 프로토콜2 TMODE 전송 여부
+	firstV2SendDone   bool          // 프로토콜2 최초 전송 여부
 
 	displayMu sync.Mutex
 	stopLoop  chan struct{}
@@ -93,16 +98,16 @@ var (
 	configFilePath = "/home/toilet/works/smart_toilet/.config"
 )
 
-// loadConfig 설정 파일을 읽어옵니다
 func loadConfig() Config {
 	defaultConfig := Config{
-		DeviceID:       "device_unknown",
-		MQTTBroker:     "tls://ijoon.iptime.org:25812",
-		MQTTLocal:      "tcp://localhost:1883",
-		MQTTUsername:   "ijoon",
-		MQTTPassword:   "vXH5iVMqTfXB",
-		SerialPort:     "/dev/ttyUSB0",
-		SerialBaudRate: 115200,
+		DeviceID:              "device_unknown",
+		MQTTBroker:            "tls://ijoon.iptime.org:25812",
+		MQTTLocal:             "tcp://localhost:1883",
+		MQTTUsername:          "ijoon",
+		MQTTPassword:          "vXH5iVMqTfXB",
+		SerialPort:            "/dev/ttyUSB0",
+		SerialBaudRate:        115200,
+		SerialProtocolVersion: 1,
 	}
 
 	if _, err := os.Stat(configFilePath); os.IsNotExist(err) {
@@ -144,8 +149,11 @@ func loadConfig() Config {
 	if config.SerialBaudRate == 0 {
 		config.SerialBaudRate = defaultConfig.SerialBaudRate
 	}
+	if config.SerialProtocolVersion == 0 {
+		config.SerialProtocolVersion = defaultConfig.SerialProtocolVersion
+	}
 
-	log.Printf("설정 파일 로드 완료: DeviceID=%s", config.DeviceID)
+	log.Printf("설정 파일 로드 완료: DeviceID=%s, LED 프로토콜=%d", config.DeviceID, config.SerialProtocolVersion)
 	return config
 }
 
@@ -218,20 +226,16 @@ func formatDisplayText(status string, weather WeatherData) string {
 
 func main() {
 	var err error
-	
-	// 설정 파일 로드
+
 	appConfig = loadConfig()
-	
-	// 시리얼 포트 초기화를 타임아웃이 있는 고루틴으로 처리
+
 	serialPortChan := make(chan serialLib.Port, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// 고루틴에서 타임아웃을 체크하면서 시리얼 포트 초기화 시도
 	go func() {
 		retryInterval := 5 * time.Second
-		
-		// 즉시 첫 시도
+
 		port, err := serial.InitSerial(appConfig.SerialPort, appConfig.SerialBaudRate)
 		if err == nil && port != nil {
 			log.Println("시리얼 포트 초기화 성공")
@@ -246,7 +250,6 @@ func main() {
 			log.Printf("시리얼 포트 초기화 실패: %v, %v 후 재시도", err, retryInterval)
 		}
 
-		// 실패 시 재시도 루프 (타임아웃 체크하면서)
 		ticker := time.NewTicker(retryInterval)
 		defer ticker.Stop()
 
@@ -274,7 +277,6 @@ func main() {
 		}
 	}()
 
-	// 타임아웃 또는 초기화 완료 대기
 	var port serialLib.Port
 	select {
 	case port = <-serialPortChan:
@@ -293,20 +295,23 @@ func main() {
 		port = nil
 	}
 
-	// 전역 변수에 포트 저장
 	serialPort = port
+	lastV2Text = ""
+	v2TModeSent = false
+	firstV2SendDone = false
 
-		// 백그라운드에서 계속 시도 (나중에 연결되면 사용 가능)
-		if port == nil {
-			go func() {
-				retryInterval := 5 * time.Second
-				for {
-					port, err := serial.InitSerial(appConfig.SerialPort, appConfig.SerialBaudRate)
+	if port == nil {
+		go func() {
+			retryInterval := 5 * time.Second
+			for {
+				port, err := serial.InitSerial(appConfig.SerialPort, appConfig.SerialBaudRate)
 				if err == nil && port != nil {
 					log.Println("시리얼 포트 나중에 연결됨")
 					displayMu.Lock()
 					serialPort = port
-					// displayLoop가 실행 중이 아니면 시작
+					lastV2Text = ""
+					v2TModeSent = false
+					firstV2SendDone = false
 					if stopLoop != nil {
 						stopLoop = make(chan struct{})
 						go displayLoop(serialPort, &latestWeather)
@@ -543,6 +548,51 @@ func sendTextToLED(port serialLib.Port, text string) {
 		return
 	}
 
+	// 신규 프로토콜(v2) 사용 시 텍스트 기반 명령으로 전송
+	if appConfig.SerialProtocolVersion == 2 {
+		// 동일 텍스트면 재전송 생략 (반복 표출 중)
+		if text == lastV2Text {
+			return
+		}
+
+		// 최초 1회 TMODE 진입
+		if !v2TModeSent {
+			if err := serial.SendData(port, serial.BuildProtocol2TMode()); err != nil {
+				log.Printf("TMODE 전송 실패(v2): %v", err)
+				return
+			}
+			time.Sleep(500 * time.Millisecond) // 문서 예제와 동일하게 충분히 대기
+			v2TModeSent = true
+		}
+
+		// 기존 반복 종료 (최초 전송은 스킵)
+		if firstV2SendDone {
+			if err := serial.SendData(port, serial.BuildProtocol2Fine()); err != nil {
+				log.Printf("FINE 전송 실패(v2): %v", err)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+
+		opts := serial.Protocol2Options{
+			PX:     0,
+			PY:     0,
+			Effect: 8,   // 좌로 흐르기 예시
+			Color:  2,   // 기본 YELLOW
+			Font:   2,   // 기본 폰트
+			Speed:  5,   // 예제값
+			Repeat: 255, // 무한 반복
+		}
+
+		packet := serial.BuildProtocol2Scenario(text, opts)
+		if err := serial.SendData(port, packet); err != nil {
+			log.Printf("데이터 전송 실패(v2): %v", err)
+			return
+		}
+
+		lastV2Text = text
+		firstV2SendDone = true
+		return
+	}
 	data := fmt.Sprintf("IDX=01,SPD=4,DLY=3,YSZ=2,FIX=0,EFF=040004000400,TXT=$C01$F00$W01$A00%s", text)
 	packet, err := serial.BuildPacket(data)
 	if err != nil {
