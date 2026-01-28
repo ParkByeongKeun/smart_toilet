@@ -666,9 +666,9 @@ func randomString(n int) string {
 func updateWeatherData() {
 	log.Println("날씨 데이터 업데이트 시작...")
 
-	// 기상청 API URL (세종 지역: 133)
-	// 기상청 API URL (세종 지역: 133)
-	url := "https://apihub.kma.go.kr/api/typ01/url/kma_sfctm2.php?stn=239&help=1&authKey=n5Lnm28-TVuS55tvPj1bAw"
+	// 기상청 API URL (대전 지역: 133)
+	// 기상청 API URL (세종 지역: 239)
+	url := "https://apihub.kma.go.kr/api/typ01/url/kma_sfctm2.php?stn=133&help=1&authKey=n5Lnm28-TVuS55tvPj1bAw"
 
 	// API 요청 보내기
 	resp, err := http.Get(url)
