@@ -18,12 +18,11 @@ import (
 
 	"smart_toilet/control_toilet"
 	mqtt "smart_toilet/mqtt"
-	serial "smart_toilet/serial" // 내부 시리얼 패키지
+	serial "smart_toilet/serial"
 	utils "smart_toilet/utils"
 
 	mqttlib "github.com/eclipse/paho.mqtt.golang"
 	serialLib "go.bug.st/serial"
-	// 외부 시리얼 라이브러리
 )
 
 type Payload struct {
@@ -43,7 +42,6 @@ type SensorData struct {
 	Motion      float64 `json:"motion"`
 }
 
-// WeatherData 구조체 정의
 type WeatherData struct {
 	Time        string  `json:"time"`
 	StationID   string  `json:"station_id"`
@@ -53,26 +51,24 @@ type WeatherData struct {
 	Humidity    float64 `json:"humidity"`
 	Pressure    float64 `json:"pressure"`
 	Rainfall    float64 `json:"rainfall"`
-	PM10        float64 `json:"pm10"`        // PM10 (μg/m³)
-	AirQuality  string  `json:"air_quality"` // 대기질 상태
+	PM10        float64 `json:"pm10"`
+	AirQuality  string  `json:"air_quality"`
 }
 
-// AirQualityData 대기질 데이터 구조체
 type AirQualityData struct {
 	PM10       float64 `json:"pm10"`
 	AirQuality string  `json:"air_quality"`
 }
 
-// Config 설정 구조체
 type Config struct {
-	DeviceID       string `json:"device_id"`        // 예: "device_unknown"
-	MQTTBroker     string `json:"mqtt_broker"`      // TLS 브로커 주소
-	MQTTLocal      string `json:"mqtt_local"`       // 로컬 브로커 주소
-	MQTTUsername   string `json:"mqtt_username"`    // MQTT 사용자명
-	MQTTPassword   string `json:"mqtt_password"`    // MQTT 비밀번호
-	SerialPort     string `json:"serial_port"`      // 시리얼 포트 경로
-	SerialBaudRate int    `json:"serial_baud_rate"` // 시리얼 보드레이트
-	// LED 전광판 프로토콜 버전 (1: 기존, 2: 신규 텍스트 명령형)
+	DeviceID              string `json:"device_id"`
+	MQTTBroker            string `json:"mqtt_broker"`
+	MQTTLocal             string `json:"mqtt_local"`
+	MQTTUsername          string `json:"mqtt_username"`
+	MQTTPassword          string `json:"mqtt_password"`
+	SerialPort            string `json:"serial_port"`
+	SerialBaudRate        int    `json:"serial_baud_rate"`
+	// 1: 기존 프로토콜, 2: 신규 텍스트 명령형
 	SerialProtocolVersion int `json:"serial_protocol_version"`
 }
 
@@ -83,19 +79,17 @@ var (
 	lb_txt            string
 	serialPort        serialLib.Port
 	controlClient     mqttlib.Client
-	lastPM10Status    string = "좋음" // PM10 이전 상태값 저장 (기본값: 좋음)
-	appConfig         Config        // 전역 설정
-	lastV2Text        string        // 프로토콜2에서 마지막으로 전송한 문구
-	v2TModeSent       bool          // 프로토콜2 TMODE 전송 여부
-	firstV2SendDone   bool          // 프로토콜2 최초 전송 여부
+	lastPM10Status    string = "좋음"
+	appConfig         Config
+	lastV2Text        string
+	v2TModeSent       bool
+	firstV2SendDone   bool
 
 	displayMu sync.Mutex
 	stopLoop  chan struct{}
 
-	// LED 텍스트 파일 경로
 	ledTextFilePath = "/home/toilet/works/smart_toilet/led_text.txt"
-	// 설정 파일 경로
-	configFilePath = "/home/toilet/works/smart_toilet/.config"
+	configFilePath  = "/home/toilet/works/smart_toilet/.config"
 )
 
 func loadConfig() Config {
@@ -107,7 +101,7 @@ func loadConfig() Config {
 		MQTTPassword:          "vXH5iVMqTfXB",
 		SerialPort:            "/dev/ttyUSB0",
 		SerialBaudRate:        115200,
-		SerialProtocolVersion: 1,
+		SerialProtocolVersion: 2,
 	}
 
 	if _, err := os.Stat(configFilePath); os.IsNotExist(err) {
@@ -127,7 +121,6 @@ func loadConfig() Config {
 		return defaultConfig
 	}
 
-	// 필수 필드가 비어있으면 기본값 사용
 	if config.DeviceID == "" {
 		config.DeviceID = defaultConfig.DeviceID
 	}
@@ -157,32 +150,29 @@ func loadConfig() Config {
 	return config
 }
 
-// loadLEDTextFromFile 파일에서 LED 텍스트를 읽어옵니다
 func loadLEDTextFromFile() string {
 	if _, err := os.Stat(ledTextFilePath); os.IsNotExist(err) {
 		log.Printf("LED 텍스트 파일이 없습니다. 기본 메시지를 사용합니다.")
-		return "살기 좋은 유성구! 테스트 중입니다."
+		return "타이틀 입력바랍니다."
 	}
 
 	data, err := ioutil.ReadFile(ledTextFilePath)
 	if err != nil {
 		log.Printf("LED 텍스트 파일 읽기 실패: %v", err)
-		return "살기 좋은 유성구! 테스트 중입니다."
+		return "타이틀 입력바랍니다."
 	}
 
 	text := strings.TrimSpace(string(data))
 	if text == "" {
 		log.Printf("LED 텍스트 파일이 비어있습니다. 기본 메시지를 사용합니다.")
-		return "살기 좋은 유성구! 테스트 중입니다."
+		return "타이틀 입력바랍니다."
 	}
 
 	log.Printf("LED 텍스트 파일에서 읽어온 메시지: %s", text)
 	return text
 }
 
-// saveLEDTextToFile LED 텍스트를 파일에 저장합니다
 func saveLEDTextToFile(text string) {
-	// 디렉토리가 없으면 생성
 	dir := "/home/toilet/works/smart_toilet"
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
 		err := os.MkdirAll(dir, 0755)
@@ -202,7 +192,6 @@ func saveLEDTextToFile(text string) {
 }
 
 func formatDisplayText(status string, weather WeatherData) string {
-	// 현재 시간 가져오기
 	now := time.Now()
 
 	var timeStr string
@@ -256,7 +245,6 @@ func main() {
 		for {
 			select {
 			case <-ctx.Done():
-				log.Println("시리얼 포트 초기화 타임아웃 (30초), 시리얼 없이 계속 진행")
 				serialPortChan <- nil
 				return
 			case <-ticker.C:
@@ -281,7 +269,6 @@ func main() {
 	select {
 	case port = <-serialPortChan:
 		if port != nil {
-			log.Println("시리얼 포트 연결됨")
 			defer func() {
 				if port != nil {
 					port.Close()
@@ -291,7 +278,6 @@ func main() {
 			log.Println("시리얼 포트 초기화 실패, 시리얼 없이 계속 진행")
 		}
 	case <-ctx.Done():
-		log.Println("시리얼 포트 초기화 타임아웃 (30초), 시리얼 없이 계속 진행")
 		port = nil
 	}
 
@@ -306,7 +292,6 @@ func main() {
 			for {
 				port, err := serial.InitSerial(appConfig.SerialPort, appConfig.SerialBaudRate)
 				if err == nil && port != nil {
-					log.Println("시리얼 포트 나중에 연결됨")
 					displayMu.Lock()
 					serialPort = port
 					lastV2Text = ""
@@ -331,14 +316,11 @@ func main() {
 	messageChan := make(chan string, 10)
 	sensorDataChan := make(chan SensorData, 1)
 
-	// 초기 메시지 설정 (파일에서 읽어오기)
 	lb_txt = loadLEDTextFromFile()
 
-	// controlClient 재구독 함수 정의
 	resubscribeControlClient := func(client mqttlib.Client) {
 		log.Println("controlClient 재구독 시작...")
-		
-		// device_id/lb 구독
+
 		topicLB := fmt.Sprintf("%s/lb", appConfig.DeviceID)
 		if err := mqtt.Subscribe(client, topicLB, 0, func(c mqttlib.Client, msg mqttlib.Message) {
 			log.Printf("%s MQTT 메시지 수신: %s", topicLB, string(msg.Payload()))
@@ -347,7 +329,6 @@ func main() {
 				log.Printf("lb 메시지 파싱 실패: %v", err)
 				return
 			}
-			// 논블로킹 전송 (버퍼가 가득 차면 로그만 남기고 스킵)
 			select {
 			case messageChan <- payload.Action:
 			default:
@@ -359,7 +340,6 @@ func main() {
 			log.Printf("%s 재구독 성공", topicLB)
 		}
 
-		// device_id/control 구독
 		topicControl := fmt.Sprintf("%s/control", appConfig.DeviceID)
 		if err := mqtt.Subscribe(client, topicControl, 0, func(c mqttlib.Client, msg mqttlib.Message) {
 			var cmd ControlCommand
@@ -392,11 +372,9 @@ func main() {
 		}
 	}
 
-	// receiveClient 재구독 함수 정의
 	resubscribeReceiveClient := func(client mqttlib.Client) {
 		log.Println("receiveClient 재구독 시작...")
-		
-		// device_id/sensor 구독
+
 		topicSensor := fmt.Sprintf("%s/sensor", appConfig.DeviceID)
 		if err := mqtt.Subscribe(client, topicSensor, 0, func(c mqttlib.Client, msg mqttlib.Message) {
 			var data SensorData
@@ -404,7 +382,6 @@ func main() {
 				log.Printf("센서 데이터 파싱 실패: %v", err)
 				return
 			}
-			// 논블로킹 전송
 			select {
 			case sensorDataChan <- data:
 			default:
@@ -416,7 +393,6 @@ func main() {
 			log.Printf("%s 재구독 성공", topicSensor)
 		}
 
-		// device_id/install_addr 구독
 		topicInstallAddr := fmt.Sprintf("%s/install_addr", appConfig.DeviceID)
 		if err := mqtt.Subscribe(client, topicInstallAddr, 0, func(c mqttlib.Client, msg mqttlib.Message) {
 			latestInstallAddr = string(msg.Payload())
@@ -428,7 +404,6 @@ func main() {
 		}
 	}
 
-	// controlClient 초기화 (재구독 함수 전달)
 	controlClient, err = mqtt.InitMQTT(appConfig.MQTTBroker, controlClientID, appConfig.MQTTUsername, appConfig.MQTTPassword, tlsconfig, resubscribeControlClient)
 	if err != nil {
 		log.Printf("dev sev MQTT 초기화 실패: %v", err)
@@ -437,7 +412,6 @@ func main() {
 		resubscribeControlClient(controlClient)
 	}
 
-	// receiveClient 초기화 (재구독 함수 전달)
 	receiveClient, err := mqtt.InitMQTT(appConfig.MQTTLocal, receiveClientID, appConfig.MQTTUsername, appConfig.MQTTPassword, nil, resubscribeReceiveClient)
 	if err != nil {
 		log.Printf("local MQTT 초기화 실패: %v", err)
@@ -446,7 +420,6 @@ func main() {
 		resubscribeReceiveClient(receiveClient)
 	}
 	go updateWeatherData()
-	// 텍스트 표시 고루틴 (시리얼 포트가 있을 때만 실행)
 	stopLoop = make(chan struct{})
 	if serialPort != nil {
 		go displayLoop(serialPort, &latestWeather)
@@ -454,23 +427,19 @@ func main() {
 		log.Println("시리얼 포트가 없어 displayLoop 시작하지 않음")
 	}
 	go control_toilet.MonitorLevelSensor()
-	// 센서 데이터 최신값 저장
 	go func() {
 		for data := range sensorDataChan {
 			latestSensor = data
 			control_toilet.UpdateSensor(control_toilet.SensorData{
 				Pm10:   data.Pm10,
 				VOC:    data.VOC,
-				Motion: fmt.Sprintf("%v", data.Motion), // motion이 float이면 string 변환 필요
+				Motion: fmt.Sprintf("%v", data.Motion),
 			})
 			control_toilet.ProcessSensor(control_toilet.GetLatestSensor())
-
-			// 센서 데이터를 MQTT로 발송
 			publishSensorData(controlClient, data)
 		}
 	}()
 
-	// 3분마다 날씨 데이터 가져오기
 	go func() {
 		ticker := time.NewTicker(3 * time.Minute)
 		defer ticker.Stop()
@@ -485,19 +454,17 @@ func main() {
 		}
 	}()
 
-	// 메시지 수신 → 바로 표시
 	for incomingText := range messageChan {
 		log.Printf("수신된 메시지: %s", incomingText)
 
-		// LED 텍스트를 파일에 저장
 		saveLEDTextToFile(incomingText)
 
 		displayMu.Lock()
 		lb_txt = incomingText
 		if stopLoop != nil {
-			close(stopLoop) // 이전 루프 중단
+			close(stopLoop)
 		}
-		stopLoop = make(chan struct{}) // 새 채널
+		stopLoop = make(chan struct{})
 		if serialPort != nil {
 			go displayLoop(serialPort, &latestWeather)
 		}
@@ -513,7 +480,6 @@ func main() {
 }
 
 func displayLoop(port serialLib.Port, weather *WeatherData) {
-	// 시리얼 포트가 없으면 루프 종료
 	if port == nil {
 		log.Println("시리얼 포트가 없어 표시 루프 종료")
 		return
@@ -522,19 +488,16 @@ func displayLoop(port serialLib.Port, weather *WeatherData) {
 	for {
 		select {
 		case <-stopLoop:
-			log.Println("표시 루프 중단됨")
 			return
 		default:
 			text := formatDisplayText(lb_txt, *weather)
 			sendTextToLED(port, text)
 
-			wait := calculateDisplayDuration(lb_txt) // lb_txt 대신 text 사용
-			log.Printf("다음 표시까지 대기: %v", wait)
+			wait := calculateDisplayDuration(lb_txt)
 			timer := time.NewTimer(wait)
 			select {
 			case <-stopLoop:
 				timer.Stop()
-				log.Println("대기 중 루프 종료")
 				return
 			case <-timer.C:
 			}
@@ -543,29 +506,24 @@ func displayLoop(port serialLib.Port, weather *WeatherData) {
 }
 
 func sendTextToLED(port serialLib.Port, text string) {
-	// 시리얼 포트가 없으면 스킵
 	if port == nil {
 		return
 	}
 
-	// 신규 프로토콜(v2) 사용 시 텍스트 기반 명령으로 전송
 	if appConfig.SerialProtocolVersion == 2 {
-		// 동일 텍스트면 재전송 생략 (반복 표출 중)
 		if text == lastV2Text {
 			return
 		}
 
-		// 최초 1회 TMODE 진입
 		if !v2TModeSent {
 			if err := serial.SendData(port, serial.BuildProtocol2TMode()); err != nil {
 				log.Printf("TMODE 전송 실패(v2): %v", err)
 				return
 			}
-			time.Sleep(500 * time.Millisecond) // 문서 예제와 동일하게 충분히 대기
+			time.Sleep(500 * time.Millisecond)
 			v2TModeSent = true
 		}
 
-		// 기존 반복 종료 (최초 전송은 스킵)
 		if firstV2SendDone {
 			if err := serial.SendData(port, serial.BuildProtocol2Fine()); err != nil {
 				log.Printf("FINE 전송 실패(v2): %v", err)
@@ -576,11 +534,11 @@ func sendTextToLED(port serialLib.Port, text string) {
 		opts := serial.Protocol2Options{
 			PX:     0,
 			PY:     0,
-			Effect: 8,   // 좌로 흐르기 예시
-			Color:  2,   // 기본 YELLOW
-			Font:   2,   // 기본 폰트
-			Speed:  5,   // 예제값
-			Repeat: 255, // 무한 반복
+			Effect: 8,
+			Color:  2,
+			Font:   2,
+			Speed:  5,
+			Repeat: 255,
 		}
 
 		packet := serial.BuildProtocol2Scenario(text, opts)
@@ -593,7 +551,7 @@ func sendTextToLED(port serialLib.Port, text string) {
 		firstV2SendDone = true
 		return
 	}
-	data := fmt.Sprintf("IDX=01,SPD=4,DLY=3,YSZ=2,FIX=0,EFF=040004000400,TXT=$C01$F00$W01$A00%s", text)
+	data := fmt.Sprintf("IDX=01,SPD=4,DLY=3,YSZ=2,FIX=0,EFF=040004000400,TXT=$C01$F00$W01$A00%s     ", text)
 	packet, err := serial.BuildPacket(data)
 	if err != nil {
 		log.Printf("패킷 생성 실패: %v", err)
@@ -604,18 +562,12 @@ func sendTextToLED(port serialLib.Port, text string) {
 		log.Printf("데이터 전송 실패: %v", err)
 		return
 	}
-
-	// fmt.Print("전송된 패킷 HEX: ")
-	// for _, b := range packet {
-	// 	fmt.Printf("%02X ", b)
-	// }
-	// fmt.Println()
 }
 
 func calculateDisplayDuration(text string) time.Duration {
 	total := 0 * time.Millisecond
-	//22 second -> 오후 02:20 온도 1 습도 1 미세먼지 1 시간
-	//파라미터 text -> 위 기본 데이터를 제외한 텍스트
+	// 22초 기본 (오후 02:20 온도 1 습도 1 미세먼지 1 표시 시간)
+	// text는 위 기본 데이터를 제외한 추가 텍스트
 	baseTime := 22 * time.Second
 
 	for _, r := range text {
@@ -635,7 +587,6 @@ func calculateDisplayDuration(text string) time.Duration {
 		}
 	}
 	total += baseTime
-	fmt.Printf("총 표시 시간: %v\n", total)
 	return total
 }
 
@@ -662,15 +613,12 @@ func randomString(n int) string {
 	return string(b)
 }
 
-// updateWeatherData 날씨 데이터를 업데이트하는 함수
 func updateWeatherData() {
 	log.Println("날씨 데이터 업데이트 시작...")
 
-	// 기상청 API URL (대전 지역: 133)
-	// 기상청 API URL (세종 지역: 239)
-	url := "https://apihub.kma.go.kr/api/typ01/url/kma_sfctm2.php?stn=133&help=1&authKey=n5Lnm28-TVuS55tvPj1bAw"
+	// 기상청 API (대전: 133, 세종: 239)
+	url := "https://apihub.kma.go.kr/api/typ01/url/kma_sfctm2.php?stn=239&help=1&authKey=n5Lnm28-TVuS55tvPj1bAw"
 
-	// API 요청 보내기
 	resp, err := http.Get(url)
 	if err != nil {
 		log.Printf("날씨 API 요청 실패: %v", err)
@@ -678,38 +626,24 @@ func updateWeatherData() {
 	}
 	defer resp.Body.Close()
 
-	// 응답 본문 읽기
 	body, err := ioutil.ReadAll(resp.Body)
 	if err != nil {
 		log.Printf("날씨 API 응답 읽기 실패: %v", err)
 		return
 	}
 
-	// 고정폭 텍스트 파싱
 	weatherDataList := parseWeatherData(string(body))
-
-	// 대기질 데이터 가져오기
 	airQualityData := getAirQualityData()
 
 	if len(weatherDataList) > 0 {
-		// 첫 번째 데이터 사용
 		weather := weatherDataList[0]
 		weather.PM10 = airQualityData.PM10
 		weather.AirQuality = airQualityData.AirQuality
 
 		displayMu.Lock()
 		latestWeather = weather
-
-		// 데이터가 변경되었으므로 displayLoop 재시작하여 새로운 텍스트 길이 반영
-		// if stopLoop != nil {
-		// 	close(stopLoop) // 이전 루프 중단
-		// }
-		// stopLoop = make(chan struct{}) // 새 채널
-		// go displayLoop(serialPort, &latestWeather)
-
 		displayMu.Unlock()
 
-		// 날씨 데이터를 MQTT로 발송
 		publishWeatherData(controlClient, weather)
 
 		log.Printf("날씨 데이터 업데이트 완료: 온도 %.1f℃, 습도 %.1f%%, 미세먼지 %s (%.1f μg/m³)",
@@ -728,23 +662,19 @@ func parseWeatherData(rawData string) []WeatherData {
 	for scanner.Scan() {
 		line := scanner.Text()
 
-		// 데이터 시작 확인
 		if strings.Contains(line, "#START7777") {
 			dataStarted = true
 			continue
 		}
 
-		// 데이터 종료 확인
 		if strings.Contains(line, "#7777END") {
 			break
 		}
 
-		// 헤더나 주석 라인 건너뛰기
 		if !dataStarted || strings.HasPrefix(line, "#") || len(strings.TrimSpace(line)) == 0 {
 			continue
 		}
 
-		// 데이터 라인 파싱
 		if len(line) >= 80 {
 			weatherData := parseDataLine(line)
 			if weatherData != nil {
@@ -761,27 +691,21 @@ func parseDataLine(line string) *WeatherData {
 		return nil
 	}
 
-	// 간단한 파싱: 공백으로 구분된 값들을 배열로 분리
 	fields := strings.Fields(line)
 
-	// 최소 필드 수 확인
 	if len(fields) < 15 {
 		return nil
 	}
 
-	// 각 필드 파싱
-	timeStr := fields[0]      // TM: 관측시각
-	stationID := fields[1]    // STN: 지점번호
-	windDirStr := fields[2]   // WD: 풍향
-	windSpeedStr := fields[3] // WS: 풍속
+	timeStr := fields[0]         // TM
+	stationID := fields[1]       // STN
+	windDirStr := fields[2]      // WD
+	windSpeedStr := fields[3]    // WS
+	pressureStr := fields[7]     // PA
+	temperatureStr := fields[11] // TA
+	humidityStr := fields[13]    // HM
+	rainfallStr := fields[9]     // RN
 
-	// 기압, 기온, 습도, 강수량은 더 뒤쪽에 위치
-	pressureStr := fields[7]     // PA: 현지기압
-	temperatureStr := fields[11] // TA: 기온
-	humidityStr := fields[13]    // HM: 상대습도
-	rainfallStr := fields[9]     // RN: 강수량
-
-	// 값 변환
 	windDir := parseFloat(windDirStr)
 	windSpeed := parseFloat(windSpeedStr)
 	pressure := parseFloat(pressureStr)
@@ -789,7 +713,7 @@ func parseDataLine(line string) *WeatherData {
 	humidity := parseFloat(humidityStr)
 	rainfall := parseFloat(rainfallStr)
 
-	// 유효하지 않은 데이터 필터링 (-9.0은 결측값)
+	// -9.0은 결측값
 	if temperature == -9.0 || humidity == -9.0 || pressure == -9.0 {
 		return nil
 	}
@@ -803,17 +727,14 @@ func parseDataLine(line string) *WeatherData {
 		Humidity:    humidity,
 		Pressure:    pressure,
 		Rainfall:    rainfall,
-		PM10:        -1.0, // 기본값, 나중에 대기질 API에서 업데이트
-		AirQuality:  "",   // 기본값, 나중에 대기질 API에서 업데이트
+		PM10:        -1.0,
+		AirQuality:  "",
 	}
 }
 
-// getAirQualityData 대기질 데이터 가져오기 (공공데이터포털 대기질 예보 API)
 func getAirQualityData() AirQualityData {
-	// 공공데이터포털 대기질 예보 API URL
 	url := "http://apis.data.go.kr/B552584/ArpltnInforInqireSvc/getMinuDustFrcstDspth"
 
-	// 파라미터 설정 (오늘 날짜 사용)
 	today := time.Now().Format("2006-01-02")
 	params := map[string]string{
 		"serviceKey": "47b863da39e2989ce3c63b260cadf3b9ef29e65d4dbaec3b44fda268840d50f6",
@@ -824,7 +745,6 @@ func getAirQualityData() AirQualityData {
 		"InformCode": "PM10",
 	}
 
-	// URL에 파라미터 추가
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		log.Printf("대기질 API 요청 생성 실패: %v", err)
@@ -834,14 +754,12 @@ func getAirQualityData() AirQualityData {
 		}
 	}
 
-	// 쿼리 파라미터 추가
 	q := req.URL.Query()
 	for key, value := range params {
 		q.Add(key, value)
 	}
 	req.URL.RawQuery = q.Encode()
 
-	// API 호출
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -853,7 +771,6 @@ func getAirQualityData() AirQualityData {
 	}
 	defer resp.Body.Close()
 
-	// 응답 본문 읽기
 	body, err := ioutil.ReadAll(resp.Body)
 	if err != nil {
 		log.Printf("대기질 API 응답 읽기 실패: %v", err)
@@ -863,9 +780,6 @@ func getAirQualityData() AirQualityData {
 		}
 	}
 
-	// log.Println("XML 응답:", string(body))
-
-	// XML 파싱하여 PM10 상태값 추출
 	pm10Status := parseXMLAirQualityData(string(body))
 	pm10Value := getPM10ValueFromStatus(pm10Status)
 
@@ -875,13 +789,9 @@ func getAirQualityData() AirQualityData {
 	}
 }
 
-// parseXMLAirQualityData XML 대기질 데이터 파싱 (공공데이터포털 API)
 func parseXMLAirQualityData(xmlData string) string {
-	// PM10 데이터만 찾기 (informCode가 PM10인 항목)
-	// 멀티라인 매칭을 위해 (?s) 플래그 사용
 	pm10Pattern := `(?s)<informCode>PM10</informCode>.*?<informGrade>([^<]+)</informGrade>`
 
-	// 정규식으로 PM10 등급 추출
 	re := regexp.MustCompile(pm10Pattern)
 	matches := re.FindStringSubmatch(xmlData)
 
@@ -889,7 +799,6 @@ func parseXMLAirQualityData(xmlData string) string {
 		gradeString := strings.TrimSpace(matches[1])
 		log.Printf("XML에서 추출한 PM10 등급 문자열: %s", gradeString)
 
-		// 세종 지역의 등급 추출
 		daejeonPattern := `세종\s*:\s*([^,]+)`
 		daejeonRe := regexp.MustCompile(daejeonPattern)
 		daejeonMatches := daejeonRe.FindStringSubmatch(gradeString)
@@ -898,7 +807,6 @@ func parseXMLAirQualityData(xmlData string) string {
 			daejeonGrade := strings.TrimSpace(daejeonMatches[1])
 			log.Printf("세종 지역 PM10 등급: %s", daejeonGrade)
 
-			// 유효한 등급인지 확인하고 이전값 업데이트
 			switch daejeonGrade {
 			case "좋음", "보통", "나쁨", "매우나쁨":
 				lastPM10Status = daejeonGrade
@@ -913,14 +821,12 @@ func parseXMLAirQualityData(xmlData string) string {
 		}
 	}
 
-	// XML에서 PM10 등급을 찾지 못한 경우 이전값 반환
 	log.Printf("XML에서 PM10 등급을 찾을 수 없음, 이전값 사용: %s", lastPM10Status)
 	return lastPM10Status
 }
 
-// getAirQualityStatus 대기질 상태 판정 (PM10 기준)
 func getAirQualityStatus(pm10 float64) string {
-	// PM10 기준 (μg/m³)
+	// PM10 (μg/m³)
 	if pm10 <= 30 {
 		return "좋음"
 	} else if pm10 <= 80 {
@@ -932,7 +838,6 @@ func getAirQualityStatus(pm10 float64) string {
 	}
 }
 
-// getPM10ValueFromStatus 상태값을 숫자 값으로 변환
 func getPM10ValueFromStatus(status string) float64 {
 	switch status {
 	case "좋음":
@@ -944,15 +849,14 @@ func getPM10ValueFromStatus(status string) float64 {
 	case "매우나쁨":
 		return 200.0
 	default:
-		log.Printf("알 수 없는 PM10 상태값: %s, 기본값 사용", status)
-		return 25.0 // 기본값을 "좋음"에 해당하는 25.0으로 설정
+		return 25.0
 	}
 }
 
 func parseFloat(s string) float64 {
 	s = strings.TrimSpace(s)
 	if s == "-9" || s == "-9.0" || s == "" {
-		return -9.0 // 결측값
+		return -9.0
 	}
 
 	val, err := strconv.ParseFloat(s, 64)
@@ -962,26 +866,22 @@ func parseFloat(s string) float64 {
 	return val
 }
 
-// publishSensorData 센서 데이터를 MQTT로 발송
 func publishSensorData(client mqttlib.Client, data SensorData) {
 	if client == nil || !client.IsConnected() {
 		log.Println("MQTT 클라이언트가 연결되지 않음, 센서 데이터 발송 스킵")
 		return
 	}
 
-	// 온도 발송 (retained message)
 	topicTemp := fmt.Sprintf("%s/data/temp", appConfig.DeviceID)
 	if err := mqtt.Publish(client, topicTemp, 0, true, fmt.Sprintf("%.1f", data.Temperature)); err != nil {
 		log.Printf("온도 데이터 발송 실패: %v", err)
 	}
 
-	// 습도 발송 (retained message)
 	topicHumidity := fmt.Sprintf("%s/data/humidity", appConfig.DeviceID)
 	if err := mqtt.Publish(client, topicHumidity, 0, true, fmt.Sprintf("%.1f", data.Humidity)); err != nil {
 		log.Printf("습도 데이터 발송 실패: %v", err)
 	}
 
-	// PM10 상태값 발송 (retained message)
 	pm10Status := getAirQualityStatus(data.Pm10)
 	topicPM10 := fmt.Sprintf("%s/data/pm10", appConfig.DeviceID)
 	if err := mqtt.Publish(client, topicPM10, 0, true, pm10Status); err != nil {
@@ -992,26 +892,22 @@ func publishSensorData(client mqttlib.Client, data SensorData) {
 		data.Temperature, data.Humidity, pm10Status)
 }
 
-// publishWeatherData 날씨 데이터를 MQTT로 발송
 func publishWeatherData(client mqttlib.Client, weather WeatherData) {
 	if client == nil || !client.IsConnected() {
 		log.Println("MQTT 클라이언트가 연결되지 않음, 날씨 데이터 발송 스킵")
 		return
 	}
 
-	// 온도 발송 (retained message)
 	topicTemp := fmt.Sprintf("%s/data/temp", appConfig.DeviceID)
 	if err := mqtt.Publish(client, topicTemp, 0, true, fmt.Sprintf("%.1f", weather.Temperature)); err != nil {
 		log.Printf("날씨 온도 데이터 발송 실패: %v", err)
 	}
 
-	// 습도 발송 (retained message)
 	topicHumidity := fmt.Sprintf("%s/data/humidity", appConfig.DeviceID)
 	if err := mqtt.Publish(client, topicHumidity, 0, true, fmt.Sprintf("%.1f", weather.Humidity)); err != nil {
 		log.Printf("날씨 습도 데이터 발송 실패: %v", err)
 	}
 
-	// PM10 상태값 발송 (retained message)
 	topicPM10 := fmt.Sprintf("%s/data/pm10", appConfig.DeviceID)
 	if err := mqtt.Publish(client, topicPM10, 0, true, weather.AirQuality); err != nil {
 		log.Printf("날씨 PM10 데이터 발송 실패: %v", err)
