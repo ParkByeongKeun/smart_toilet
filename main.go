@@ -150,6 +150,15 @@ func loadConfig() Config {
 	return config
 }
 
+func isMQTTLocalDisabled(mqttLocal string) bool {
+	switch strings.ToLower(strings.TrimSpace(mqttLocal)) {
+	case "-", "none", "off", "disabled":
+		return true
+	default:
+		return false
+	}
+}
+
 func loadLEDTextFromFile() string {
 	if _, err := os.Stat(ledTextFilePath); os.IsNotExist(err) {
 		log.Printf("LED 텍스트 파일이 없습니다. 기본 메시지를 사용합니다.")
@@ -214,8 +223,6 @@ func formatDisplayText(status string, weather WeatherData) string {
 }
 
 func main() {
-	var err error
-
 	appConfig = loadConfig()
 
 	serialPortChan := make(chan serialLib.Port, 1)
@@ -344,11 +351,9 @@ func main() {
 		if err := mqtt.Subscribe(client, topicControl, 0, func(c mqttlib.Client, msg mqttlib.Message) {
 			var cmd ControlCommand
 			if err := json.Unmarshal(msg.Payload(), &cmd); err != nil {
-				log.Printf("control 메시지 파싱 실패: %v", err)
+				log.Printf("control message failed: %v", err)
 				return
 			}
-
-			log.Printf("control 명령 수신: %s", cmd.Command)
 
 			switch cmd.Command {
 			case "motor_start":
@@ -373,8 +378,6 @@ func main() {
 	}
 
 	resubscribeReceiveClient := func(client mqttlib.Client) {
-		log.Println("receiveClient 재구독 시작...")
-
 		topicSensor := fmt.Sprintf("%s/sensor", appConfig.DeviceID)
 		if err := mqtt.Subscribe(client, topicSensor, 0, func(c mqttlib.Client, msg mqttlib.Message) {
 			var data SensorData
@@ -404,20 +407,21 @@ func main() {
 		}
 	}
 
-	controlClient, err = mqtt.InitMQTT(appConfig.MQTTBroker, controlClientID, appConfig.MQTTUsername, appConfig.MQTTPassword, tlsconfig, resubscribeControlClient)
-	if err != nil {
-		log.Printf("dev sev MQTT 초기화 실패: %v", err)
-	} else {
+	// MQTT 클라이언트는 백그라운드에서 재시도하며 연결 (네트워크/브로커 준비 전 부팅 대비)
+	go func() {
+		controlClient = mqtt.InitMQTTWithRetry(appConfig.MQTTBroker, controlClientID, appConfig.MQTTUsername, appConfig.MQTTPassword, tlsconfig, resubscribeControlClient)
 		log.Println("controlClient 초기화 성공, 초기 구독 시작...")
 		resubscribeControlClient(controlClient)
-	}
+	}()
 
-	receiveClient, err := mqtt.InitMQTT(appConfig.MQTTLocal, receiveClientID, appConfig.MQTTUsername, appConfig.MQTTPassword, nil, resubscribeReceiveClient)
-	if err != nil {
-		log.Printf("local MQTT 초기화 실패: %v", err)
+	if isMQTTLocalDisabled(appConfig.MQTTLocal) {
+		log.Println("mqtt_local 비활성화(-/none/off), 로컬 MQTT(sensor/install_addr) 구독 생략")
 	} else {
-		log.Println("receiveClient 초기화 성공, 초기 구독 시작...")
-		resubscribeReceiveClient(receiveClient)
+		go func() {
+			c := mqtt.InitMQTTWithRetry(appConfig.MQTTLocal, receiveClientID, appConfig.MQTTUsername, appConfig.MQTTPassword, nil, resubscribeReceiveClient)
+			log.Println("receiveClient 초기화 성공, 초기 구독 시작...")
+			resubscribeReceiveClient(c)
+		}()
 	}
 	go updateWeatherData()
 	stopLoop = make(chan struct{})
@@ -471,7 +475,6 @@ func main() {
 		displayMu.Unlock()
 
 		text := formatDisplayText(lb_txt, latestWeather)
-		log.Printf("즉시 출력: %s", text)
 		if serialPort != nil {
 			sendTextToLED(serialPort, text)
 		}
@@ -614,7 +617,7 @@ func randomString(n int) string {
 }
 
 func updateWeatherData() {
-	log.Println("날씨 데이터 업데이트 시작...")
+	log.Println("Weather data update started...")
 
 	// 기상청 API (대전: 133, 세종: 239)
 	url := "https://apihub.kma.go.kr/api/typ01/url/kma_sfctm2.php?stn=239&help=1&authKey=n5Lnm28-TVuS55tvPj1bAw"
